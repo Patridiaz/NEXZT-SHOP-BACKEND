@@ -455,6 +455,64 @@ export class ProductService {
   }
 
 
+  private readBulkWebStock(
+    rows: { rowNumber: number; values: unknown[] }[],
+    column: number | undefined,
+    getCellValue: (value: unknown) => string,
+  ): Map<number, number> {
+    const webStockByRow = new Map<number, number>();
+    if (column === undefined) return webStockByRow;
+
+    const errors: { row: number; message: string }[] = [];
+    for (const { rowNumber, values } of rows) {
+      const raw = getCellValue(values[column]);
+      if (raw === '') continue;
+
+      const maxStock = Number(raw);
+      if (!/^\d+$/.test(raw) || maxStock > 2_147_483_647) {
+        errors.push({ row: rowNumber, message: 'maxStock debe ser un número entero entre 0 y 2147483647.' });
+      } else {
+        webStockByRow.set(rowNumber, maxStock);
+      }
+    }
+
+    if (errors.length > 0) {
+      throw new BadRequestException({ message: 'Se encontraron errores en el archivo Excel.', errors });
+    }
+    return webStockByRow;
+  }
+
+  private readBulkUnitCosts(
+    rows: { rowNumber: number; values: unknown[] }[],
+    headerMap: Map<string, number>,
+    getCellValue: (value: unknown) => string,
+  ): Map<number, number> {
+    const column = ['costprice', 'costo', 'preciocosto', 'costounitario']
+      .map(header => headerMap.get(header))
+      .find(index => index !== undefined);
+    const costs = new Map<number, number>();
+    if (column === undefined) return costs;
+
+    const errors: { row: number; message: string }[] = [];
+
+    for (const { rowNumber, values } of rows) {
+      const raw = getCellValue(values[column]);
+      if (raw === '') continue;
+
+      const cost = Number(raw.replace(',', '.'));
+      if (!/^\d+(?:[.,]\d{1,2})?$/.test(raw) || cost > 99_999_999.99) {
+        errors.push({ row: rowNumber, message: 'costPrice debe ser un número entre 0 y 99999999,99, con hasta dos decimales.' });
+      } else {
+        costs.set(rowNumber, cost);
+      }
+    }
+
+    if (errors.length > 0) {
+      throw new BadRequestException({ message: 'Se encontraron errores en el archivo Excel.', errors });
+    }
+    return costs;
+  }
+
   async bulkPreview(fileBuffer: any) {
     const workbook = new Workbook();
     await workbook.xlsx.load(fileBuffer);
@@ -516,6 +574,8 @@ export class ProductService {
       throw new BadRequestException('El archivo Excel no contiene filas de datos para procesar.');
     }
 
+    const webStockByRow = this.readBulkWebStock(rowsData, headerMap.get('maxstock') ?? headerMap.get('stockweb'), getCellValue);
+    const unitCosts = this.readBulkUnitCosts(rowsData, headerMap, getCellValue);
     const brandNames = new Set(rowsData.map(r => getCol(r.values, ['brandname', 'brand', 'marca'], 8)).filter(Boolean));
     const gameNames = new Set(rowsData.map(r => getCol(r.values, ['gamename', 'game', 'juego'], 9)).filter(Boolean));
     const editionNames = new Set(rowsData.map(r => getCol(r.values, ['editionname', 'edition', 'edicion'], 10)).filter(Boolean));
@@ -566,7 +626,6 @@ export class ProductService {
 
     for (const { rowNumber, values } of rowsData) {
       const isVisibleStr = getCol(values, ['isvisible', 'visible'], 15).toUpperCase();
-      const rawCostPrice = getCol(values, ['costprice', 'costo', 'preciocosto'], 5);
       const rawPrice = getCol(values, ['price', 'precio'], 6);
       const rawStock = getCol(values, ['stock', 'cantidad'], 7);
       const rawOfferPrice = getCol(values, ['offerprice', 'preciooferta'], 13);
@@ -592,7 +651,6 @@ export class ProductService {
         barcode: getCol(values, ['barcode', 'codigobarras'], 2),
         name: getCol(values, ['name', 'nombre'], 3),
         description: getCol(values, ['description', 'descripcion'], 4),
-        costPrice: rawCostPrice ? parseFloat(rawCostPrice) : 0,
         price: parseFloat(rawPrice),
         stock: parseInt(rawStock, 10),
         brandName: getCol(values, ['brandname', 'brand', 'marca'], 8),
@@ -658,10 +716,11 @@ export class ProductService {
         subdivisionName: rowData.subdivisionName || '-',
         rarityName: rowData.rarityName || '-',
         price: rowData.price,
-        costPrice: rowData.costPrice,
+        costPrice: unitCosts.get(rowNumber) ?? Number(existingProduct?.costPrice ?? 0),
         stockToAdd: rowData.stock,
         currentStock,
         newTotalStock,
+        maxStock: webStockByRow.get(rowNumber) ?? existingProduct?.maxStock,
         isNew,
         status: isNew ? 'NUEVO' : 'ACTUALIZACIÓN',
         isVisible,
@@ -751,6 +810,8 @@ export class ProductService {
       throw new BadRequestException('El archivo Excel no contiene filas de datos para procesar.');
     }
 
+    const webStockByRow = this.readBulkWebStock(rowsData, headerMap.get('maxstock') ?? headerMap.get('stockweb'), getCellValue);
+    const unitCosts = this.readBulkUnitCosts(rowsData, headerMap, getCellValue);
     const brandNames = new Set(rowsData.map(r => getCol(r.values, ['brandname', 'brand', 'marca'], 8)).filter(Boolean));
     const gameNames = new Set(rowsData.map(r => getCol(r.values, ['gamename', 'game', 'juego'], 9)).filter(Boolean));
     const editionNames = new Set(rowsData.map(r => getCol(r.values, ['editionname', 'edition', 'edicion'], 10)).filter(Boolean));
@@ -811,7 +872,6 @@ export class ProductService {
 
     for (const { rowNumber, values } of rowsData) {
       const isVisibleStr = getCol(values, ['isvisible', 'visible'], 15).toUpperCase();
-      const rawCostPrice = getCol(values, ['costprice', 'costo', 'preciocosto'], 5);
       const rawPrice = getCol(values, ['price', 'precio'], 6);
       const rawStock = getCol(values, ['stock', 'cantidad'], 7);
       const rawOfferPrice = getCol(values, ['offerprice', 'preciooferta'], 13);
@@ -837,7 +897,6 @@ export class ProductService {
         barcode: getCol(values, ['barcode', 'codigobarras'], 2),
         name: getCol(values, ['name', 'nombre'], 3),
         description: getCol(values, ['description', 'descripcion'], 4),
-        costPrice: rawCostPrice ? parseFloat(rawCostPrice) : 0,
         price: parseFloat(rawPrice),
         stock: parseInt(rawStock, 10),
         brandName: getCol(values, ['brandname', 'brand', 'marca'], 8),
@@ -947,22 +1006,17 @@ export class ProductService {
 
       // Si el producto ya existe: sumar el nuevo stock y calcular costo promedio ponderado
       const prevStock = existingProduct?.stock || 0;
-      let newStock = prevStock + rowData.stock;
-      let finalCostPrice = rowData.costPrice;
-      let barcodeToAssign = rowData.barcode || existingProduct?.barcode || this.generateBarcode();
-
-      if (existingProduct) {
-        if (rowData.costPrice > 0) {
-          const totalCostPrev = prevStock * Number(existingProduct.costPrice || 0);
-          const totalCostNew = rowData.stock * rowData.costPrice;
-          finalCostPrice = newStock > 0 ? Number(((totalCostPrev + totalCostNew) / newStock).toFixed(2)) : rowData.costPrice;
-        } else {
-          finalCostPrice = Number(existingProduct.costPrice || 0);
-        }
-      }
+      const currentCost = Number(existingProduct?.costPrice ?? 0);
+      const importedCost = unitCosts.get(rowNumber);
+      const unitCost = importedCost ?? currentCost;
+      const barcodeToAssign = rowData.barcode || existingProduct?.barcode || this.generateBarcode();
+      const finalCostPrice = importedCost !== undefined && prevStock > 0 && rowData.stock > 0
+        ? Number(((prevStock * currentCost + rowData.stock * unitCost) / (prevStock + rowData.stock)).toFixed(2))
+        : importedCost;
 
       const productData = {
         ...(existingProduct || {}),
+        maxStock: webStockByRow.get(rowNumber) ?? existingProduct?.maxStock,
         code: rowData.code,
         barcode: barcodeToAssign,
         name: rowData.name,
@@ -988,7 +1042,7 @@ export class ProductService {
         kardexMovementsToRegister.push({
           productCode: rowData.code,
           quantity: rowData.stock,
-          unitCost: rowData.costPrice,
+          unitCost,
         });
       }
     }
@@ -1015,7 +1069,7 @@ export class ProductService {
             unitCost: m.unitCost,
             reference: 'Carga Masiva Excel',
             notes: `Ingreso masivo de ${m.quantity} unidades por archivo Excel`,
-          });
+          }, { preserveProductCost: true });
         }
       }
 

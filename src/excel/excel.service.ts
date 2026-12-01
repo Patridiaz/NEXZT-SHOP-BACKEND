@@ -39,8 +39,12 @@ export class ExcelService {
     helpSheet.addRow({ text: '   - Si la Marca, Juego, Edición, Subdivisión o Rareza NO existen en el sistema, se CREARÁN AUTOMÁTICAMENTE al procesar la carga.' });
     helpSheet.addRow({ text: '   - Si se especifica una Subdivisión junto a un Juego, dicha subdivisión quedará automáticamente asociada al juego.' });
     helpSheet.addRow({ text: '6. FORMATOS:' });
+    helpSheet.addRow({ text: '   - costPrice: costo unitario de compra, opcional, con hasta dos decimales y sin separador de miles.' });
+    helpSheet.addRow({ text: '   - Si costPrice está vacío, se usa el costo actual o cero para productos nuevos.' });
     helpSheet.addRow({ text: '   - price / offerPrice: Solo números enteros o decimales, sin signos de peso ni puntos separadores de miles.' });
     helpSheet.addRow({ text: '   - imageUrl: URL completa o ruta de la imagen principal del producto.' });
+    helpSheet.addRow({ text: '   - maxStock: cupo de venta web. Usa un entero igual o mayor que 0. Con 0 se bloquea la venta web.' });
+    helpSheet.addRow({ text: '   - Si maxStock está vacío, se conserva el cupo actual o se usa el predeterminado para productos nuevos.' });
     helpSheet.addRow({ text: '' });
     helpSheet.addRow({ text: 'Por favor, no modifiques los nombres de las columnas ni de las hojas del archivo.' });
 
@@ -63,6 +67,7 @@ export class ExcelService {
       { header: 'purchaseLimit', key: 'purchaseLimit', width: 15 },
       { header: 'isVisible', key: 'isVisible', width: 15 },
       { header: 'imageUrl', key: 'imageUrl', width: 35 },
+      { header: 'maxStock', key: 'maxStock', width: 14 },
     ];
 
     // --- Item de prueba único ---
@@ -82,7 +87,8 @@ export class ExcelService {
       offerPrice: 8990,
       purchaseLimit: 5,
       isVisible: 'SI',
-      imageUrl: 'https://via.placeholder.com/300'
+      imageUrl: 'https://via.placeholder.com/300',
+      maxStock: 10,
     });
 
     // --- Hojas de Datos de Referencia ---

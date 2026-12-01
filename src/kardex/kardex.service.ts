@@ -20,7 +20,10 @@ export class KardexService {
   /**
    * Registra un movimiento de Kardex y actualiza el stock/costo del producto en una transacción atómica.
    */
-  async registerMovement(dto: CreateKardexMovementDto): Promise<Kardex> {
+  async registerMovement(
+    dto: CreateKardexMovementDto,
+    { preserveProductCost = false } = {},
+  ): Promise<Kardex> {
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
@@ -55,7 +58,7 @@ export class KardexService {
       }
 
       // Si se proporciona un costo unitario válido, actualizar el costo del producto directamente
-      if (dto.unitCost !== undefined && dto.unitCost > 0) {
+      if (!preserveProductCost && dto.unitCost !== undefined && dto.unitCost > 0) {
         product.costPrice = dto.unitCost;
       }
 
