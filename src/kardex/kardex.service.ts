@@ -158,7 +158,7 @@ export class KardexService {
       const stock = p.stock || 0;
       const cost = Number(p.costPrice || 0);
       const price = Number(p.price || 0);
-      const minStock = p.minStock || 5;
+      const minStock = p.minStock ?? 5;
 
       totalStockItems += stock;
       totalInventoryValueCost += stock * cost;
@@ -166,7 +166,7 @@ export class KardexService {
 
       if (stock === 0) {
         outOfStockCount++;
-      } else if (stock <= minStock) {
+      } else if (stock > 0 && stock <= minStock) {
         lowStockCount++;
       }
     }

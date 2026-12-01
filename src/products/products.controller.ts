@@ -66,6 +66,7 @@ export class ProductController {
     @Query('code') code?: string,
     @Query('name') name?: string,
     @Query('showHidden') showHidden?: string,
+    @Query('stockStatus') stockStatus?: 'low' | 'out',
   ) {
     return this.productService.findAll({
       page,
@@ -83,6 +84,7 @@ export class ProductController {
       code,
       name,
       showHidden: showHidden === 'true',
+      stockStatus,
     });
   }
   @Public()

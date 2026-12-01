@@ -135,6 +135,7 @@ export class ProductService {
     sort?: string;
     order?: 'ASC' | 'DESC';
     showHidden?: boolean; // Solo admin: si es true, muestra todos los productos
+    stockStatus?: 'low' | 'out';
   }) {
     const {
       page = 1,
@@ -152,6 +153,7 @@ export class ProductService {
       sort = 'name',
       order = 'ASC',
       showHidden = false,
+      stockStatus,
     } = filters;
 
     // LOG PARA DEBUG EN LA TERMINAL (Ayuda al usuario a ver qué llega del frontend)
@@ -169,6 +171,11 @@ export class ProductService {
     // Solo mostrar productos visibles en la tienda pública
     if (!showHidden) {
       query.andWhere('product.isVisible = true');
+    }
+    if (stockStatus === 'low') {
+      query.andWhere('product.stock > 0 AND product.stock <= COALESCE(product.minStock, 5)');
+    } else if (stockStatus === 'out') {
+      query.andWhere('product.stock = 0');
     }
 
     // La búsqueda por texto general
@@ -226,6 +233,7 @@ export class ProductService {
 
     const sortKey = sortMap[sort] || 'product.name';
     query.orderBy(sortKey, order);
+    if (stockStatus) query.addOrderBy('product.id', 'ASC');
 
     query.skip((page - 1) * limit).take(limit);
 
