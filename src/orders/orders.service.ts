@@ -604,7 +604,11 @@ export class OrdersService {
     const formatDate = (d: Date) => new Date(d).toLocaleDateString('es-CL', { year: 'numeric', month: 'long', day: 'numeric' });
 
     return new Promise((resolve, reject) => {
-      const doc = new PDFDocument({ size: 'A4', margin: 40 });
+      const margin = 40;
+      const doc = new PDFDocument({
+        size: 'A4',
+        margins: { top: margin, left: margin, right: margin, bottom: 0 },
+      });
       const chunks: Buffer[] = [];
 
       doc.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -613,8 +617,15 @@ export class OrdersService {
 
       const logoPath = path.join(process.cwd(), 'uploads', 'logo Next Z.png');
       const pageWidth = doc.page.width;
-      const margin = 40;
       const contentWidth = pageWidth - (margin * 2);
+      const footerY = doc.page.height - 55;
+      const contentBottom = footerY - 16;
+      const drawFooter = () => {
+        doc.rect(0, footerY, pageWidth, 55).fill('#0f172a');
+        doc.rect(0, footerY, pageWidth, 3).fill('#c8102e');
+        doc.font('Helvetica-Bold').fontSize(9.5).fillColor('#ffffff').text('¡Gracias por tu compra en Next Z Shop!', 0, footerY + 14, { align: 'center', width: pageWidth });
+        doc.font('Helvetica').fontSize(8).fillColor('#94a3b8').text(`contacto@nextz.cl  •  www.nextz.cl  •  © ${new Date().getFullYear()} Next Z Shop. Todos los derechos reservados.`, 0, footerY + 32, { align: 'center', width: pageWidth });
+      };
 
       // === HEADER BANNER ===
       doc.rect(0, 0, pageWidth, 90).fill('#c8102e');
@@ -662,15 +673,26 @@ export class OrdersService {
       doc.font('Helvetica').fontSize(9).fillColor('#0f172a').text(addressText, rightColX, cardY + 58, { width: 220 });
 
       // === PRODUCT TABLE ===
+      const continuationY = margin + 28;
+      const tableHeaderHeight = 24;
       let tableY = cardY + cardHeight + 16;
-      doc.rect(margin, tableY, contentWidth, 24).fill('#1e293b');
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor('#ffffff');
-      doc.text('DESCRIPCIÓN DEL PRODUCTO', margin + 12, tableY + 7, { width: 230 });
-      doc.text('CANT.', margin + 250, tableY + 7, { width: 45, align: 'center' });
-      doc.text('PRECIO UNIT.', margin + 300, tableY + 7, { width: 90, align: 'right' });
-      doc.text('SUBTOTAL', margin + 395, tableY + 7, { width: 105, align: 'right' });
-
-      tableY += 24;
+      const drawTableHeader = () => {
+        doc.rect(margin, tableY, contentWidth, tableHeaderHeight).fill('#1e293b');
+        doc.font('Helvetica-Bold').fontSize(8.5).fillColor('#ffffff');
+        doc.text('DESCRIPCIÓN DEL PRODUCTO', margin + 12, tableY + 7, { width: 230 });
+        doc.text('CANT.', margin + 250, tableY + 7, { width: 45, align: 'center' });
+        doc.text('PRECIO UNIT.', margin + 300, tableY + 7, { width: 90, align: 'right' });
+        doc.text('SUBTOTAL', margin + 395, tableY + 7, { width: 105, align: 'right' });
+        tableY += tableHeaderHeight;
+      };
+      const nextPage = () => {
+        drawFooter();
+        doc.addPage();
+        doc.font('Helvetica-Bold').fontSize(12).fillColor('#0f172a')
+          .text(`ORDEN DE COMPRA ${codeText}`, margin, margin, { width: contentWidth });
+        tableY = continuationY;
+      };
+      drawTableHeader();
 
       if (order.items && order.items.length > 0) {
         let isEven = false;
@@ -679,19 +701,32 @@ export class OrdersService {
           const rowBg = isEven ? '#ffffff' : '#f8fafc';
           isEven = !isEven;
 
-          doc.rect(margin, tableY, contentWidth, 24).fill(rowBg);
+          const nameOptions = { width: 230 };
+          doc.font('Helvetica').fontSize(9);
+          const maxRowHeight = contentBottom - continuationY - tableHeaderHeight;
+          const rowHeight = Math.min(maxRowHeight, Math.max(24, Math.ceil(doc.heightOfString(name, nameOptions)) + 14));
+          if (tableY + rowHeight > contentBottom) {
+            nextPage();
+            drawTableHeader();
+          }
+
+          doc.rect(margin, tableY, contentWidth, rowHeight).fill(rowBg);
           doc.font('Helvetica').fontSize(9).fillColor('#0f172a');
-          doc.text(name, margin + 12, tableY + 7, { width: 230 });
+          doc.text(name, margin + 12, tableY + 7, { ...nameOptions, height: rowHeight - 14, ellipsis: true });
           doc.text(String(item.quantity), margin + 250, tableY + 7, { width: 45, align: 'center' });
           doc.text(formatCLP(Number(item.price)), margin + 300, tableY + 7, { width: 90, align: 'right' });
           doc.font('Helvetica-Bold').text(formatCLP(Number(item.price) * item.quantity), margin + 395, tableY + 7, { width: 105, align: 'right' });
 
-          tableY += 24;
+          tableY += rowHeight;
           doc.moveTo(margin, tableY).lineTo(margin + contentWidth, tableY).strokeColor('#e2e8f0').lineWidth(0.5).stroke();
         }
       }
 
       // === TOTALES BOX ===
+      const hasShipping = Number(order.shippingCost) > 0;
+      const totalCardHeight = 32;
+      const totalsHeight = 14 + 18 + (hasShipping ? 18 : 0) + totalCardHeight;
+      if (tableY + totalsHeight > contentBottom) nextPage();
       tableY += 14;
       const subtotal = order.items ? order.items.reduce((acc, item) => acc + (Number(item.price) * item.quantity), 0) : Number(order.total);
       const totalsBoxWidth = 220;
@@ -701,26 +736,18 @@ export class OrdersService {
       doc.font('Helvetica').fontSize(9.5).fillColor('#0f172a').text(formatCLP(subtotal), totalsBoxX + 105, tableY, { width: 115, align: 'right' });
       tableY += 18;
 
-      if (Number(order.shippingCost) > 0) {
+      if (hasShipping) {
         doc.font('Helvetica').fontSize(9).fillColor('#64748b').text('Costo de Envío:', totalsBoxX, tableY, { width: 100, align: 'right' });
         doc.font('Helvetica').fontSize(9.5).fillColor('#0f172a').text(formatCLP(Number(order.shippingCost)), totalsBoxX + 105, tableY, { width: 115, align: 'right' });
         tableY += 18;
       }
 
-      const totalCardHeight = 32;
       doc.roundedRect(totalsBoxX, tableY, totalsBoxWidth, totalCardHeight, 6).fill('#c8102e');
       doc.font('Helvetica-Bold').fontSize(11).fillColor('#ffffff').text('TOTAL PAGADO:', totalsBoxX + 12, tableY + 9);
       doc.font('Helvetica-Bold').fontSize(13).fillColor('#ffffff').text(formatCLP(Number(order.total)), totalsBoxX + 100, tableY + 9, { width: 110, align: 'right' });
 
       // === FOOTER ===
-      const footerHeight = 55;
-      const footerY = doc.page.height - footerHeight;
-      doc.rect(0, footerY, pageWidth, footerHeight).fill('#0f172a');
-      doc.rect(0, footerY, pageWidth, 3).fill('#c8102e');
-
-      doc.font('Helvetica-Bold').fontSize(9.5).fillColor('#ffffff').text('¡Gracias por tu compra en Next Z Shop!', 0, footerY + 14, { align: 'center', width: pageWidth });
-      doc.font('Helvetica').fontSize(8).fillColor('#94a3b8').text(`contacto@nextz.cl  •  www.nextz.cl  •  © ${new Date().getFullYear()} Next Z Shop. Todos los derechos reservados.`, 0, footerY + 32, { align: 'center', width: pageWidth });
-
+      drawFooter();
       doc.end();
     });
   }
