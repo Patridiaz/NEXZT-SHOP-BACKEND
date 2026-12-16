@@ -1,4 +1,6 @@
 import 'reflect-metadata';
+import axios from 'axios';
+import { createHash } from 'node:crypto';
 import { DataSource } from 'typeorm';
 import { randomUUID } from 'node:crypto';
 import { PaymentService } from './payment.service';
@@ -44,6 +46,12 @@ integration('Integracion de pagos PostgreSQL', () => {
 
   const responses = new Map<string, any>();
 
+  const guestToken = 'a'.repeat(64);
+  const originalEnv = { ...process.env };
+
+  let flowPost: jest.SpyInstance;
+
+
   beforeAll(async () => {
     if (
       process.env.NODE_ENV !== 'test' ||
@@ -87,6 +95,20 @@ integration('Integracion de pagos PostgreSQL', () => {
       db.manager,
     );
 
+    process.env.FLOW_BASE_URL =
+      'https://sandbox.flow.cl/api';
+
+    process.env.FLOW_API_KEY = 'fake-api-key';
+    process.env.FLOW_SECRET_KEY = 'fake-secret-key';
+
+    process.env.FLOW_CONFIRM_URL =
+      'https://example.invalid/payments/confirm';
+
+    process.env.FLOW_RETURN_URL =
+      'https://example.invalid/payments/return';
+
+    flowPost = jest.spyOn(axios, 'post');
+
     service = new PaymentService(
       db.getRepository(PaymentTransaction),
       db.getRepository(Order),
@@ -125,12 +147,29 @@ integration('Integracion de pagos PostgreSQL', () => {
   }, 30000);
 
   afterAll(async () => {
+    jest.restoreAllMocks();
+    process.env = originalEnv;
+
+
     if (db?.isInitialized) {
       await db.destroy();
     }
   });
 
   beforeEach(() => {
+    flowPost.mockReset();
+
+    flowPost.mockImplementation(async () => ({
+      data: {
+        token: `test-${randomUUID()}`,
+        url: 'https://sandbox.flow.cl/app/web/pay.php',
+        flowOrder: 3000000 + Math.floor(
+          Math.random() * 100000000,
+        ),
+      },
+    }));
+
+
     mail.sendOrderPaidEmail.mockClear();
     mail.sendOrderCancelledEmail.mockClear();
     mail.sendOrderStatusUpdateEmail.mockClear();
@@ -711,6 +750,224 @@ integration('Integracion de pagos PostgreSQL', () => {
 
     expect(s.product.stock).toBe(7);
     expect(s.movements).toHaveLength(1);
+  });
+
+
+  async function checkoutFixture() {
+    const f = await fixture();
+
+    await db.query(
+      'DELETE FROM payment_transaction WHERE id = $1',
+      [f.paymentId],
+    );
+
+    const hash = createHash('sha256')
+      .update(guestToken)
+      .digest('hex');
+
+    await db.query(
+      `UPDATE "order"
+       SET "guestAccessTokenHash" = $1,
+           "guestAccessExpiresAt" =
+             NOW() + INTERVAL '30 minutes'
+       WHERE id = $2`,
+      [hash, f.orderId],
+    );
+
+    return f;
+  }
+
+  it('crea un pago para un invitado autorizado', async () => {
+    const f = await checkoutFixture();
+
+    const result = await service.createPayment(
+      f.orderId, undefined, guestToken,
+    );
+
+    expect(result.token).toBeTruthy();
+    expect(flowPost).toHaveBeenCalledTimes(1);
+
+    const [payment] = await db.query(
+      `SELECT * FROM payment_transaction
+       WHERE "orderId" = $1`,
+      [f.orderId],
+    );
+
+    expect(payment.attemptState).toBe('ACTIVE');
+    expect(payment.token).toBe(result.token);
+    expect(Number(payment.amount)).toBe(3000);
+    expect(payment.currency).toBe('CLP');
+
+    const [url, body] = flowPost.mock.calls[0];
+    const params = new URLSearchParams(body);
+
+    expect(url).toBe(
+      'https://sandbox.flow.cl/api/payment/create',
+    );
+
+    expect(params.get('amount')).toBe('3000');
+    expect(params.get('currency')).toBe('CLP');
+    expect(params.get('commerceOrder'))
+      .toBe(payment.commerceOrder);
+    expect(params.get('s')).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it('rechaza crear un pago sin autorizacion', async () => {
+    const f = await checkoutFixture();
+
+    await expect(
+      service.createPayment(f.orderId, 999999),
+    ).rejects.toThrow();
+
+    expect(flowPost).not.toHaveBeenCalled();
+  });
+
+  it('rechaza crear pagos de pedidos vencidos', async () => {
+    const f = await checkoutFixture();
+
+    await db.query(
+      `UPDATE "order"
+       SET "expiresAt" = NOW() - INTERVAL '1 hour'
+       WHERE id = $1`,
+      [f.orderId],
+    );
+
+    await expect(
+      service.createPayment(
+        f.orderId, undefined, guestToken,
+      ),
+    ).rejects.toThrow();
+
+    expect(flowPost).not.toHaveBeenCalled();
+  });
+
+  it('reutiliza un pago activo sin crear otro cobro', async () => {
+    const f = await checkoutFixture();
+
+    const first = await service.createPayment(
+      f.orderId, undefined, guestToken,
+    );
+
+    const second = await service.createPayment(
+      f.orderId, undefined, guestToken,
+    );
+
+    expect(first).toEqual(second);
+    expect(flowPost).toHaveBeenCalledTimes(1);
+  });
+
+  it('impide crear cobros simultaneos duplicados', async () => {
+    const f = await checkoutFixture();
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 5 }, () =>
+        service.createPayment(
+          f.orderId, undefined, guestToken,
+        ),
+      ),
+    );
+
+    expect(
+      results.some(r => r.status === 'fulfilled'),
+    ).toBe(true);
+
+    expect(flowPost).toHaveBeenCalledTimes(1);
+
+    const payments = await db.query(
+      `SELECT id FROM payment_transaction
+       WHERE "orderId" = $1`,
+      [f.orderId],
+    );
+
+    expect(payments).toHaveLength(1);
+  });
+
+  it('conserva un intento desconocido ante errores de Flow', async () => {
+    const f = await checkoutFixture();
+
+    flowPost.mockRejectedValueOnce(
+      new Error('Timeout simulado'),
+    );
+
+    await expect(
+      service.createPayment(
+        f.orderId, undefined, guestToken,
+      ),
+    ).rejects.toThrow();
+
+    const [payment] = await db.query(
+      `SELECT "attemptState", "requiresReview"
+       FROM payment_transaction
+       WHERE "orderId" = $1`,
+      [f.orderId],
+    );
+
+    expect(payment.attemptState).toBe('UNKNOWN');
+    expect(payment.requiresReview).toBe(true);
+
+    await expect(
+      service.createPayment(
+        f.orderId, undefined, guestToken,
+      ),
+    ).rejects.toThrow();
+
+    expect(flowPost).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechaza una URL externa no autorizada', async () => {
+    const f = await checkoutFixture();
+
+    flowPost.mockResolvedValueOnce({
+      data: {
+        token: 'test-token',
+        url: 'https://example.invalid/payment',
+        flowOrder: 900000001,
+      },
+    });
+
+    await expect(
+      service.createPayment(
+        f.orderId, undefined, guestToken,
+      ),
+    ).rejects.toThrow();
+
+    const [payment] = await db.query(
+      `SELECT "attemptState", "requiresReview"
+       FROM payment_transaction
+       WHERE "orderId" = $1`,
+      [f.orderId],
+    );
+
+    expect(payment.attemptState).toBe('UNKNOWN');
+    expect(payment.requiresReview).toBe(true);
+  });
+
+  it('rechaza tokens invalidos devueltos por Flow', async () => {
+    const f = await checkoutFixture();
+
+    flowPost.mockResolvedValueOnce({
+      data: {
+        token: 'token invalido!',
+        url: 'https://sandbox.flow.cl/app/web/pay.php',
+        flowOrder: 900000002,
+      },
+    });
+
+    await expect(
+      service.createPayment(
+        f.orderId, undefined, guestToken,
+      ),
+    ).rejects.toThrow();
+
+    const [payment] = await db.query(
+      `SELECT "attemptState", "requiresReview"
+       FROM payment_transaction
+       WHERE "orderId" = $1`,
+      [f.orderId],
+    );
+
+    expect(payment.attemptState).toBe('UNKNOWN');
+    expect(payment.requiresReview).toBe(true);
   });
 
 });

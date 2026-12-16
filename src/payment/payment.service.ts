@@ -242,10 +242,11 @@ export class PaymentService {
 
       if (
         typeof data?.token !== 'string' ||
-        !data.token ||
-        data.token.length > 512 ||
+        !/^[a-zA-Z0-9_-]{1,512}$/.test(data.token) ||
         typeof data.url !== 'string' ||
-        data.flowOrder == null
+        !['number', 'string'].includes(typeof data.flowOrder) ||
+        !/^[1-9][0-9]*$/.test(String(data.flowOrder)) ||
+        !Number.isSafeInteger(Number(data.flowOrder))
       ) {
         throw new Error('Respuesta Flow invalida');
       }
@@ -256,6 +257,7 @@ export class PaymentService {
         paymentUrl.protocol !== 'https:' ||
         paymentUrl.username ||
         paymentUrl.password ||
+        paymentUrl.port ||
         !['www.flow.cl', 'flow.cl', 'sandbox.flow.cl']
           .includes(paymentUrl.hostname)
       ) {
@@ -654,6 +656,17 @@ export class PaymentService {
       );
     }
 
+    if (
+      ![
+        'https://www.flow.cl/api',
+        'https://sandbox.flow.cl/api',
+      ].includes(this.baseUrl)
+    ) {
+      throw new ServiceUnavailableException(
+        'Configuracion de pagos invalida',
+      );
+    }
+
     try {
       const params = {
         apiKey: this.apiKey,
@@ -734,6 +747,17 @@ export class PaymentService {
     ) {
       throw new ServiceUnavailableException(
         'Servicio de pagos no disponible',
+      );
+    }
+
+    if (
+      ![
+        'https://www.flow.cl/api',
+        'https://sandbox.flow.cl/api',
+      ].includes(this.baseUrl)
+    ) {
+      throw new ServiceUnavailableException(
+        'Configuracion de pagos invalida',
       );
     }
 
