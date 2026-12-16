@@ -246,7 +246,8 @@ export class ProductService {
       .leftJoinAndSelect('product.brand', 'brand')
       .leftJoinAndSelect('product.game', 'game')
       .leftJoinAndSelect('product.edition', 'edition')
-      .leftJoinAndSelect('product.rarity', 'rarity');
+      .leftJoinAndSelect('product.rarity', 'rarity')
+      .where('product.isVisible = true');
 
     if (filters.game) {
       query.andWhere('game.name = :gameName', { gameName: filters.game });
@@ -263,18 +264,25 @@ export class ProductService {
   }
 
 
-  async findOne(id: number): Promise<Product> {
+  async findOne(id: number, includeHidden = true): Promise<Product> {
     const product = await this.productRepo.findOne({
-      where: { id },
+      where: includeHidden
+        ? { id }
+        : { id, isVisible: true },
       relations: ['brand', 'edition', 'game', 'rarity', 'subdivision'],
     });
     if (!product) throw new NotFoundException('Product not found');
     return product;
   }
 
-  async findByBarcode(barcode: string): Promise<Product> {
+  async findByBarcode(barcode: string, includeHidden = true): Promise<Product> {
     const product = await this.productRepo.findOne({
-      where: [{ barcode }, { code: barcode }],
+      where: includeHidden
+        ? [{ barcode }, { code: barcode }]
+        : [
+            { barcode, isVisible: true },
+            { code: barcode, isVisible: true },
+          ],
       relations: ['brand', 'edition', 'game', 'rarity', 'subdivision'],
     });
     if (!product) throw new NotFoundException(`Producto con código ${barcode} no fue encontrado`);
@@ -420,6 +428,7 @@ export class ProductService {
     // 2. Ahora buscamos los productos completos por esos IDs, con sus relaciones
     return this.productRepo.find({
       where: {
+        isVisible: true,
         id: In(randomIds), // Usa el operador "In" para buscar por una lista de IDs
       },
       relations: ['brand', 'edition', 'game', 'rarity'], // Carga las relaciones que necesites
@@ -1163,13 +1172,14 @@ export class ProductService {
     }
   }
 
-  async findByIds(ids: number[]): Promise<Product[]> {
+  async findByIds(ids: number[], includeHidden = true): Promise<Product[]> {
     if (!ids || ids.length === 0) {
       return []; // Devuelve un arreglo vacío si no se proporcionan IDs
     }
     return this.productRepo.find({
       where: {
         id: In(ids),
+        ...(!includeHidden ? { isVisible: true } : {}),
       },
     });
   }

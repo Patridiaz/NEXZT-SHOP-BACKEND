@@ -20,6 +20,7 @@ import { diskStorage } from 'multer';
 import { extname } from 'path';
 import { ProductCategory } from './enums/product-category.enum';
 import { Product } from './product.entity';
+import { toPublicProduct } from './product-response';
 import { ExcelService } from 'src/excel/excel.service';
 import type { Response } from 'express';
 import { GetProductsByIdsDto } from './dto/get-products-by-ids.dto';
@@ -50,7 +51,7 @@ export class ProductController {
 
   @Public()
   @Get()
-  findAll(
+  async findAll(
     @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number,
     @Query('limit', new DefaultValuePipe(10), ParseIntPipe) limit: number,
     @Query('search') search?: string,
@@ -67,10 +68,14 @@ export class ProductController {
     @Query('name') name?: string,
     @Query('showHidden') showHidden?: string,
     @Query('stockStatus') stockStatus?: 'low' | 'out',
+    @Req() req?: any,
   ) {
-    return this.productService.findAll({
-      page,
-      limit,
+    const isAdmin =
+      req?.user?.role === UserRole.ADMIN;
+
+    const result = await this.productService.findAll({
+      page: Math.max(1, page),
+      limit: Math.max(1, Math.min(limit, 200)),
       search,
       category,
       game,
@@ -83,28 +88,59 @@ export class ProductController {
       order,
       code,
       name,
-      showHidden: showHidden === 'true',
-      stockStatus,
+      showHidden:
+        req?.user?.role === UserRole.ADMIN &&
+        showHidden === 'true',
+      stockStatus: isAdmin ? stockStatus : undefined,
     });
+
+    return isAdmin
+      ? result
+      : {
+          total: result.total,
+          data: result.data.map(toPublicProduct),
+        };
   }
   @Public()
   @Get('filter-by')
-  findByFilter(@Query('game') game?: string, @Query('category') category?: string) {
-    return this.productService.findByFilter({ game, category });
+  async findByFilter(
+    @Query('game') game?: string,
+    @Query('category') category?: string,
+  ) {
+    const products =
+      await this.productService.findByFilter({ game, category });
+
+    return products.map(toPublicProduct);
   }
 
   @Public()
   @Get('random')
-  findRandom(
-    @Query('limit', new DefaultValuePipe(3), ParseIntPipe) limit: number,
+  async findRandom(
+    @Query('limit', new DefaultValuePipe(3), ParseIntPipe)
+    limit: number,
   ) {
-    return this.productService.findRandom(limit);
+    const products = await this.productService.findRandom(
+      Math.max(1, Math.min(limit, 50)),
+    );
+
+    return products.map(toPublicProduct);
   }
 
   @Public()
   @Get('barcode/:barcode')
-  findByBarcode(@Param('barcode') barcode: string): Promise<Product> {
-    return this.productService.findByBarcode(barcode);
+  async findByBarcode(
+    @Param('barcode') barcode: string,
+    @Req() req: any,
+  ) {
+    const isAdmin =
+      req?.user?.role === UserRole.ADMIN;
+
+    const product = await this.productService.findByBarcode(
+      barcode,
+      isAdmin,
+    );
+
+    return isAdmin ? product : toPublicProduct(product);
   }
 
   // --- Endpoints de Carga Masiva y Alertas ---
@@ -116,6 +152,8 @@ export class ProductController {
   }
 
   @Get('bulk/template')
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
   async downloadTemplate(@Res() res: Response) {
     const buffer = await this.excelService.generateProductTemplate();
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
@@ -125,14 +163,19 @@ export class ProductController {
 
   @Public()
   @Get(':id')
-  findOne(
-    @Param('id', ParseIntPipe) id: number // ✅ 2. Aplica el Pipe aquí
-  ): Promise<Product> {
-    const product = this.productService.findOne(id);
-    if (!product) {
-      throw new NotFoundException('Producto no encontrado');
-    }
-    return product;
+  async findOne(
+    @Param('id', ParseIntPipe) id: number,
+    @Req() req: any,
+  ) {
+    const isAdmin =
+      req?.user?.role === UserRole.ADMIN;
+
+    const product = await this.productService.findOne(
+      id,
+      isAdmin,
+    );
+
+    return isAdmin ? product : toPublicProduct(product);
   }
 
   @Patch(':id')
@@ -156,7 +199,16 @@ export class ProductController {
   }
 
   @Post('bulk/preview')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @UseInterceptors(FileInterceptor('file', {
+    limits: {
+      fileSize: 10 * 1024 * 1024,
+      files: 1,
+      fields: 5,
+      parts: 6,
+    },
+  }))
   async bulkPreview(
     @UploadedFile(
       new ParseFilePipe({
@@ -171,7 +223,16 @@ export class ProductController {
   }
 
   @Post('bulk')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @UseInterceptors(FileInterceptor('file', {
+    limits: {
+      fileSize: 10 * 1024 * 1024,
+      files: 1,
+      fields: 5,
+      parts: 6,
+    },
+  }))
   async bulkCreate(
     @UploadedFile(
       new ParseFilePipe({
@@ -187,7 +248,20 @@ export class ProductController {
 
   @Public()
   @Post('by-ids')
-  findByIds(@Body() body: GetProductsByIdsDto): Promise<Product[]> {
-    return this.productService.findByIds(body.ids);
+  async findByIds(
+    @Body() body: GetProductsByIdsDto,
+    @Req() req: any,
+  ) {
+    const isAdmin =
+      req?.user?.role === UserRole.ADMIN;
+
+    const products = await this.productService.findByIds(
+      body.ids,
+      isAdmin,
+    );
+
+    return isAdmin
+      ? products
+      : products.map(toPublicProduct);
   }
 }

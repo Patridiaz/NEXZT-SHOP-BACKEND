@@ -5,6 +5,7 @@ import { ValidationPipe } from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { join } from 'path';
 import cookieParser from 'cookie-parser';
+import { SensitiveDataInterceptor } from './common/interceptors/sensitive-data.interceptor';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
@@ -29,6 +30,10 @@ async function bootstrap() {
     whitelist: true,
     // ... tus otras opciones
   }));
+
+  app.useGlobalInterceptors(
+    new SensitiveDataInterceptor(),
+  );
 
   app.use(cookieParser());
 
