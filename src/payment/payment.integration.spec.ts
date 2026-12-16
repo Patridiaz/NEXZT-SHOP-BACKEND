@@ -2063,4 +2063,38 @@ integration('Integracion de pagos PostgreSQL', () => {
     ).toHaveLength(1);
   });
 
+
+  it.each([
+    'javascript:alert(1)',
+    'http://example.com/image.png',
+    '/uploads/../archivo.png',
+  ])('rechaza URL insegura durante importacion: %s',
+    async imageUrl => {
+      const row = await bulkRow({ imageUrl });
+      const buffer = await bulkWorkbook([row]);
+
+      await expect(
+        products.bulkCreate(buffer),
+      ).rejects.toThrow();
+
+      expect(
+        await db.getRepository(Product)
+          .findOneBy({ code: row.code }),
+      ).toBeNull();
+    },
+  );
+
+  it('importa producto con imagen HTTPS valida', async () => {
+    const imageUrl = 'https://cdn.example.com/product.webp';
+    const row = await bulkRow({ imageUrl });
+    const buffer = await bulkWorkbook([row]);
+
+    await products.bulkCreate(buffer);
+
+    const product = await db.getRepository(Product)
+      .findOneByOrFail({ code: row.code });
+
+    expect(product.imageUrl).toBe(imageUrl);
+  });
+
 });

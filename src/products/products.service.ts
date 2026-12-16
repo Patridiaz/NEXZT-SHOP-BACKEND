@@ -1,3 +1,4 @@
+import { isSafeImageUrl } from '../common/files/safe-url';
 import { ConflictException } from '@nestjs/common';
 import { loadSafeWorkbook } from '../common/files/safe-workbook';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
@@ -789,6 +790,18 @@ export class ProductService {
         imageUrl: getCol(values, ['imageurl', 'image', 'imagen'], 16),
       };
 
+      if (
+        rowData.imageUrl &&
+        !isSafeImageUrl(rowData.imageUrl)
+      ) {
+        errors.push({
+          row: rowNumber,
+          message: 'URL de imagen no permitida',
+        });
+
+        continue;
+      }
+
       if (!rowData.code || !rowData.name || isNaN(rowData.price) || isNaN(rowData.stock) || !rowData.brandName) {
         errors.push({ row: rowNumber, message: 'Las columnas code, name, price, stock y brandName son obligatorias.' });
         continue;
@@ -1084,6 +1097,18 @@ export class ProductService {
       };
 
       // --- Validar Fila ---
+      if (
+        rowData.imageUrl &&
+        !isSafeImageUrl(rowData.imageUrl)
+      ) {
+        errors.push({
+          row: rowNumber,
+          message: 'URL de imagen no permitida',
+        });
+
+        continue;
+      }
+
       if (!rowData.code || !rowData.name || isNaN(rowData.price) || isNaN(rowData.stock) || !rowData.brandName) {
         errors.push({ row: rowNumber, message: 'Las columnas code, name, price, stock y brandName son obligatorias.' });
         continue;
