@@ -10,7 +10,7 @@ COPY package.json package-lock.json ./
 
 RUN npm ci --include=dev
 
-COPY . .
+COPY --chown=node:node . .
 
 RUN npm run build
 
