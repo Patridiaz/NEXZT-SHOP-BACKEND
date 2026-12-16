@@ -8,7 +8,7 @@ export class Kardex {
   @PrimaryGeneratedColumn()
   id: number;
 
-  @ManyToOne(() => Product, { onDelete: 'CASCADE', nullable: false })
+  @ManyToOne(() => Product, { onDelete: 'RESTRICT', nullable: false })
   @JoinColumn({ name: 'product_id' })
   product: Product;
 

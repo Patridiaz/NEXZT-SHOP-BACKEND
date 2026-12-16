@@ -1995,4 +1995,72 @@ integration('Integracion de pagos PostgreSQL', () => {
     expect(flowPost).not.toHaveBeenCalled();
   });
 
+
+  it('protege historial Kardex al eliminar producto', async () => {
+    const dto = await adminProductDto(10);
+    const product = await products.create(dto, undefined as any);
+
+    await expect(
+      products.remove(product.id),
+    ).rejects.toMatchObject({
+      status: 409,
+    });
+
+    expect(
+      await db.getRepository(Product)
+        .findOneBy({ id: product.id }),
+    ).not.toBeNull();
+
+    expect(
+      await adminMovements(product.id),
+    ).toHaveLength(1);
+  });
+
+  it('PostgreSQL impide eliminar producto con Kardex', async () => {
+    const dto = await adminProductDto(10);
+    const product = await products.create(dto, undefined as any);
+
+    await expect(
+      db.query(
+        'DELETE FROM products WHERE id = $1',
+        [product.id],
+      ),
+    ).rejects.toMatchObject({
+      code: '23503',
+    });
+
+    expect(
+      await adminMovements(product.id),
+    ).toHaveLength(1);
+  });
+
+  it('permite eliminar producto sin referencias', async () => {
+    const dto = await adminProductDto(0);
+    const product = await products.create(dto, undefined as any);
+
+    await products.remove(product.id);
+
+    expect(
+      await db.getRepository(Product)
+        .findOneBy({ id: product.id }),
+    ).toBeNull();
+  });
+
+  it('ocultar producto conserva stock e historial', async () => {
+    const dto = await adminProductDto(10);
+    const product = await products.create(dto, undefined as any);
+
+    const result = await products.update(
+      product.id,
+      { isVisible: false },
+    );
+
+    expect(result.isVisible).toBe(false);
+    expect(result.stock).toBe(10);
+
+    expect(
+      await adminMovements(product.id),
+    ).toHaveLength(1);
+  });
+
 });

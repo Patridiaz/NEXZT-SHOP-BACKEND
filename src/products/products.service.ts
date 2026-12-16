@@ -1,3 +1,4 @@
+import { ConflictException } from '@nestjs/common';
 import { loadSafeWorkbook } from '../common/files/safe-workbook';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -467,8 +468,31 @@ export class ProductService {
   }
 
   async remove(id: number): Promise<void> {
-    const product = await this.findOne(id);
-    await this.productRepo.remove(product);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      throw new BadRequestException(
+        'Identificador de producto invalido',
+      );
+    }
+
+    try {
+      const result = await this.productRepo.delete(id);
+
+      if (!result.affected) {
+        throw new NotFoundException(
+          'Producto no encontrado',
+        );
+      }
+    } catch (error) {
+      if (
+        (error as { code?: string }).code === '23503'
+      ) {
+        throw new ConflictException(
+          'No se puede eliminar un producto con historial o referencias',
+        );
+      }
+
+      throw error;
+    }
   }
 
   /**

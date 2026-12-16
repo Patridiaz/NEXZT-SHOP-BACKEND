@@ -69,4 +69,23 @@ describe('Seguridad Kardex', () => {
     expect(service.registerMovement)
       .not.toHaveBeenCalled();
   });
+
+  it.each([
+    KardexMovementType.SALIDA_VENTA,
+    KardexMovementType.ENTRADA_CARGA_MASIVA,
+    KardexMovementType.DEVOLUCION_CLIENTE,
+  ])('rechaza movimientos comerciales manuales: %s',
+    async movementType => {
+      await expect(
+        controller.registerMovement(
+          { ...movement, movementType },
+          { user: { id: 10 } },
+        ),
+      ).rejects.toThrow();
+
+      expect(service.registerMovement)
+        .not.toHaveBeenCalled();
+    },
+  );
+
 });
