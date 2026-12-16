@@ -1,3 +1,4 @@
+import { Workbook } from 'exceljs';
 import 'reflect-metadata';
 import axios from 'axios';
 import { createHash } from 'node:crypto';
@@ -34,6 +35,8 @@ integration('Integracion de pagos PostgreSQL', () => {
   let service: PaymentService;
   let ordersService: OrdersService;
   let tasksService: TasksService;
+  let products: ProductService;
+  let kardex: KardexService;
 
   const runId = randomUUID();
   const mail = {
@@ -79,13 +82,13 @@ integration('Integracion de pagos PostgreSQL', () => {
 
     await db.initialize();
 
-    const kardex = new KardexService(
+    kardex = new KardexService(
       db.getRepository(Kardex),
       db.getRepository(Product),
       db,
     );
 
-    const products = new ProductService(
+    products = new ProductService(
       db.getRepository(Product),
       db.getRepository(Brand),
       db.getRepository(Edition),
@@ -1516,6 +1519,445 @@ integration('Integracion de pagos PostgreSQL', () => {
     }
 
     expect(flowPost).not.toHaveBeenCalled();
+  });
+
+
+  async function adminProductDto(stock = 10) {
+    const key = randomUUID();
+
+    const brand = await db.getRepository(Brand).save({
+      name: `TEST-ADMIN-${key}`,
+    });
+
+    return {
+      code: `ADMIN-${key}`,
+      name: 'Producto administrativo de prueba',
+      price: 1000,
+      costPrice: 500,
+      stock,
+      brandId: brand.id,
+    };
+  }
+
+  async function adminMovements(productId: number) {
+    return db.getRepository(Kardex).find({
+      where: { product: { id: productId } },
+      order: { id: 'ASC' },
+    });
+  }
+
+  it('crea producto con stock inicial auditado', async () => {
+    const dto = await adminProductDto(10);
+
+    const product = await products.create(
+      dto, undefined as any,
+    );
+
+    expect(product.stock).toBe(10);
+
+    const movements = await adminMovements(product.id);
+
+    expect(movements).toHaveLength(1);
+    expect(movements[0].previousStock).toBe(0);
+    expect(movements[0].newStock).toBe(10);
+    expect(movements[0].quantity).toBe(10);
+  });
+
+  it('crea producto sin movimientos cuando stock es cero', async () => {
+    const dto = await adminProductDto(0);
+
+    const product = await products.create(
+      dto, undefined as any,
+    );
+
+    expect(product.stock).toBe(0);
+
+    expect(
+      await adminMovements(product.id),
+    ).toHaveLength(0);
+  });
+
+  it('revierte creacion si falla Kardex', async () => {
+    const dto = await adminProductDto(10);
+
+    const spy = jest.spyOn(kardex, 'registerMovement')
+      .mockRejectedValueOnce(
+        new Error('Fallo simulado de Kardex'),
+      );
+
+    try {
+      await expect(
+        products.create(dto, undefined as any),
+      ).rejects.toThrow();
+
+      expect(
+        await db.getRepository(Product).findOneBy({
+          code: dto.code,
+        }),
+      ).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('registra ajuste positivo administrativo', async () => {
+    const f = await fixture(10);
+
+    const result = await products.update(
+      f.productId,
+      { stock: 15 },
+    );
+
+    expect(result.stock).toBe(15);
+
+    const movements = await adminMovements(f.productId);
+
+    expect(movements).toHaveLength(1);
+    expect(movements[0].quantity).toBe(5);
+    expect(movements[0].previousStock).toBe(10);
+    expect(movements[0].newStock).toBe(15);
+  });
+
+  it('registra ajuste negativo administrativo', async () => {
+    const f = await fixture(10);
+
+    const result = await products.update(
+      f.productId,
+      { stock: 4 },
+    );
+
+    expect(result.stock).toBe(4);
+
+    const movements = await adminMovements(f.productId);
+
+    expect(movements).toHaveLength(1);
+    expect(movements[0].quantity).toBe(6);
+    expect(movements[0].previousStock).toBe(10);
+    expect(movements[0].newStock).toBe(4);
+  });
+
+  it('rechaza stock administrativo negativo', async () => {
+    const f = await fixture(10);
+
+    await expect(
+      products.update(f.productId, { stock: -1 }),
+    ).rejects.toThrow();
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(10);
+    expect(current.movements).toHaveLength(0);
+  });
+
+  it('revierte modificaciones si falla Kardex', async () => {
+    const f = await fixture(10);
+
+    const before = await db.getRepository(Product)
+      .findOneByOrFail({ id: f.productId });
+
+    const spy = jest.spyOn(kardex, 'registerMovement')
+      .mockRejectedValueOnce(
+        new Error('Fallo simulado de Kardex'),
+      );
+
+    try {
+      await expect(
+        products.update(f.productId, {
+          stock: 20,
+          name: 'Nombre que debe revertirse',
+          price: 9999,
+        }),
+      ).rejects.toThrow();
+
+      const after = await db.getRepository(Product)
+        .findOneByOrFail({ id: f.productId });
+
+      expect(after.stock).toBe(10);
+      expect(after.name).toBe(before.name);
+      expect(after.price).toBe(before.price);
+
+      expect(
+        await adminMovements(f.productId),
+      ).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('conserva stock cuando una edicion coincide con una venta POS', async () => {
+    const { f, seller, dto } = await posFixture(10);
+
+    await Promise.all([
+      products.update(f.productId, {
+        name: 'Producto actualizado',
+      }),
+      ordersService.createPosOrder(dto, seller),
+    ]);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+
+    const product = await db.getRepository(Product)
+      .findOneByOrFail({ id: f.productId });
+
+    expect(product.name).toBe('Producto actualizado');
+  });
+
+
+  async function bulkRow(overrides: any = {}) {
+    const key = randomUUID();
+
+    return {
+      code: `BULK-${key}`,
+      barcode: `BAR-${key}`,
+      name: 'Producto Excel de prueba',
+      price: 1000,
+      stock: 10,
+      brandName: `BRAND-${key}`,
+      costPrice: 500,
+      ...overrides,
+    };
+  }
+
+  async function bulkWorkbook(rows: any[]) {
+    const workbook = new Workbook();
+    const sheet = workbook.addWorksheet(
+      'Plantilla Productos',
+    );
+
+    sheet.columns = [
+      { header: 'code', key: 'code' },
+      { header: 'barcode', key: 'barcode' },
+      { header: 'name', key: 'name' },
+      { header: 'description', key: 'description' },
+      { header: 'costPrice', key: 'costPrice' },
+      { header: 'price', key: 'price' },
+      { header: 'stock', key: 'stock' },
+      { header: 'brandName', key: 'brandName' },
+      { header: 'gameName', key: 'gameName' },
+      { header: 'editionName', key: 'editionName' },
+      { header: 'category', key: 'category' },
+      { header: 'rarityName', key: 'rarityName' },
+      { header: 'offerPrice', key: 'offerPrice' },
+      { header: 'purchaseLimit', key: 'purchaseLimit' },
+      { header: 'isVisible', key: 'isVisible' },
+      { header: 'imageUrl', key: 'imageUrl' },
+    ];
+
+    rows.forEach(row => sheet.addRow(row));
+
+    return workbook.xlsx.writeBuffer();
+  }
+
+  it('importa producto nuevo con stock auditado', async () => {
+    const row = await bulkRow();
+
+    await products.bulkCreate(
+      await bulkWorkbook([row]),
+    );
+
+    const product = await db.getRepository(Product)
+      .findOneByOrFail({ code: row.code });
+
+    expect(product.stock).toBe(10);
+
+    const movements = await adminMovements(product.id);
+
+    expect(movements).toHaveLength(1);
+    expect(movements[0].previousStock).toBe(0);
+    expect(movements[0].newStock).toBe(10);
+  });
+
+  it('incrementa stock existente mediante Excel', async () => {
+    const row = await bulkRow();
+
+    await products.bulkCreate(
+      await bulkWorkbook([row]),
+    );
+
+    await products.bulkCreate(
+      await bulkWorkbook([{ ...row, stock: 5 }]),
+    );
+
+    const product = await db.getRepository(Product)
+      .findOneByOrFail({ code: row.code });
+
+    expect(product.stock).toBe(15);
+
+    const movements = await adminMovements(product.id);
+
+    expect(movements).toHaveLength(2);
+    expect(movements[1].previousStock).toBe(10);
+    expect(movements[1].newStock).toBe(15);
+  });
+
+  it('calcula costo promedio ponderado en Excel', async () => {
+    const row = await bulkRow({
+      stock: 10,
+      costPrice: 500,
+    });
+
+    await products.bulkCreate(
+      await bulkWorkbook([row]),
+    );
+
+    await products.bulkCreate(
+      await bulkWorkbook([{
+        ...row,
+        stock: 5,
+        costPrice: 800,
+      }]),
+    );
+
+    const product = await db.getRepository(Product)
+      .findOneByOrFail({ code: row.code });
+
+    expect(product.stock).toBe(15);
+    expect(Number(product.costPrice)).toBe(600);
+  });
+
+  it('rechaza productos duplicados en Excel', async () => {
+    const row = await bulkRow();
+
+    await expect(
+      products.bulkCreate(
+        await bulkWorkbook([row, row]),
+      ),
+    ).rejects.toThrow();
+
+    expect(
+      await db.getRepository(Product)
+        .findOneBy({ code: row.code }),
+    ).toBeNull();
+
+    expect(
+      await db.getRepository(Brand)
+        .findOneBy({ name: row.brandName }),
+    ).toBeNull();
+  });
+
+  it('rechaza conflicto entre codigo y barcode', async () => {
+    const first = await bulkRow();
+    const second = await bulkRow();
+
+    await products.bulkCreate(
+      await bulkWorkbook([first, second]),
+    );
+
+    await expect(
+      products.bulkCreate(
+        await bulkWorkbook([{
+          ...first,
+          barcode: second.barcode,
+          stock: 5,
+        }]),
+      ),
+    ).rejects.toThrow();
+
+    const a = await db.getRepository(Product)
+      .findOneByOrFail({ code: first.code });
+
+    const b = await db.getRepository(Product)
+      .findOneByOrFail({ code: second.code });
+
+    expect(a.stock).toBe(10);
+    expect(b.stock).toBe(10);
+  });
+
+  it('revierte importacion completa por fila invalida', async () => {
+    const valid = await bulkRow();
+    const invalid = await bulkRow({ stock: -5 });
+
+    await expect(
+      products.bulkCreate(
+        await bulkWorkbook([valid, invalid]),
+      ),
+    ).rejects.toThrow();
+
+    expect(
+      await db.getRepository(Product)
+        .findOneBy({ code: valid.code }),
+    ).toBeNull();
+
+    expect(
+      await db.getRepository(Brand)
+        .findOneBy({ name: valid.brandName }),
+    ).toBeNull();
+  });
+
+  it('revierte carga masiva si falla Kardex', async () => {
+    const first = await bulkRow();
+    const second = await bulkRow();
+
+    const original = kardex.registerMovement.bind(kardex);
+    let calls = 0;
+
+    const spy = jest.spyOn(kardex, 'registerMovement')
+      .mockImplementation(async (...args) => {
+        calls++;
+
+        if (calls === 2) {
+          throw new Error('Fallo simulado de Kardex');
+        }
+
+        return original(...args);
+      });
+
+    try {
+      await expect(
+        products.bulkCreate(
+          await bulkWorkbook([first, second]),
+        ),
+      ).rejects.toThrow();
+
+      expect(calls).toBe(2);
+
+      for (const row of [first, second]) {
+        expect(
+          await db.getRepository(Product)
+            .findOneBy({ code: row.code }),
+        ).toBeNull();
+
+        expect(
+          await db.getRepository(Brand)
+            .findOneBy({ name: row.brandName }),
+        ).toBeNull();
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('mantiene stock entre carga Excel y venta POS', async () => {
+    const { f, seller, dto } = await posFixture(10);
+
+    const product = await db.getRepository(Product)
+      .findOneOrFail({
+        where: { id: f.productId },
+        relations: ['brand'],
+      });
+
+    const row = await bulkRow({
+      code: product.code,
+      barcode: product.barcode || '',
+      brandName: product.brand.name,
+      stock: 5,
+      costPrice: 500,
+    });
+
+    const buffer = await bulkWorkbook([row]);
+
+    await Promise.all([
+      products.bulkCreate(buffer),
+      ordersService.createPosOrder(dto, seller),
+    ]);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(12);
+    expect(current.movements).toHaveLength(2);
   });
 
 });
