@@ -970,4 +970,271 @@ integration('Integracion de pagos PostgreSQL', () => {
     expect(payment.requiresReview).toBe(true);
   });
 
+
+  it('concilia un pago sin token mediante referencia', async () => {
+    const f = await fixture();
+    const response = responses.get(f.token);
+
+    await db.query(
+      `UPDATE payment_transaction
+       SET token = NULL,
+           "flowOrder" = NULL,
+           "attemptState" = 'UNKNOWN',
+           "requiresReview" = true
+       WHERE id = $1`,
+      [f.paymentId],
+    );
+
+    const flowGet = jest.spyOn(axios, 'get')
+      .mockResolvedValueOnce({ data: response });
+
+    try {
+      const result = await service.reconcilePayment(
+        f.paymentId,
+      );
+
+      expect(result.state).toBe('processed');
+      expect(flowGet).toHaveBeenCalledTimes(1);
+
+      const url = new URL(flowGet.mock.calls[0][0]);
+
+      expect(url.hostname).toBe('sandbox.flow.cl');
+
+      expect(url.pathname).toBe(
+        '/api/payment/getStatusByCommerceId',
+      );
+
+      expect(url.searchParams.get('commerceId'))
+        .toBe(response.commerceOrder);
+
+      expect(url.searchParams.get('s'))
+        .toMatch(/^[a-f0-9]{64}$/);
+
+      const s = await snapshot(f);
+
+      expect(s.product.stock).toBe(7);
+      expect(s.order.status).toBe('PAGADO');
+      expect(s.payment.attemptState).toBe('PROCESSED');
+      expect(s.movements).toHaveLength(1);
+
+      expect(flowPost).not.toHaveBeenCalled();
+    } finally {
+      flowGet.mockRestore();
+    }
+  });
+
+  it('concilia un pago activo mediante su token', async () => {
+    const f = await fixture();
+
+    const result = await service.reconcilePayment(
+      f.paymentId,
+    );
+
+    const s = await snapshot(f);
+
+    expect(result.state).toBe('processed');
+    expect(s.product.stock).toBe(7);
+    expect(s.movements).toHaveLength(1);
+    expect(flowPost).not.toHaveBeenCalled();
+  });
+
+  it('omite la conciliacion de pagos procesados', async () => {
+    const f = await fixture();
+
+    await service.confirmPayment({ token: f.token });
+
+    const result = await service.reconcilePayment(
+      f.paymentId,
+    );
+
+    expect(result.state).toBe('skipped');
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(7);
+    expect(s.movements).toHaveLength(1);
+    expect(flowPost).not.toHaveBeenCalled();
+  });
+
+  it('no interfiere con intentos de creacion recientes', async () => {
+    const f = await fixture();
+
+    await db.query(
+      `UPDATE payment_transaction
+       SET "attemptState" = 'CREATING',
+           token = NULL,
+           "createdAt" = NOW()
+       WHERE id = $1`,
+      [f.paymentId],
+    );
+
+    const result = await service.reconcilePayment(
+      f.paymentId,
+    );
+
+    expect(result.state).toBe('creating');
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(10);
+    expect(s.movements).toHaveLength(0);
+    expect(flowPost).not.toHaveBeenCalled();
+  });
+
+  it('conserva intentos desconocidos si falla la conciliacion', async () => {
+    const f = await fixture();
+
+    await db.query(
+      `UPDATE payment_transaction
+       SET token = NULL,
+           "flowOrder" = NULL,
+           "attemptState" = 'UNKNOWN',
+           "requiresReview" = true
+       WHERE id = $1`,
+      [f.paymentId],
+    );
+
+    const flowGet = jest.spyOn(axios, 'get')
+      .mockRejectedValueOnce(
+        new Error('Interrupcion simulada'),
+      );
+
+    try {
+      await expect(
+        service.reconcilePayment(f.paymentId),
+      ).rejects.toThrow();
+
+      const s = await snapshot(f);
+
+      expect(s.payment.attemptState).toBe('UNKNOWN');
+      expect(s.payment.requiresReview).toBe(true);
+      expect(s.product.stock).toBe(10);
+      expect(s.movements).toHaveLength(0);
+      expect(flowPost).not.toHaveBeenCalled();
+    } finally {
+      flowGet.mockRestore();
+    }
+  });
+
+
+  it('respeta la desactivacion de conciliacion', async () => {
+    const previous =
+      process.env.FLOW_RECONCILIATION_ENABLED;
+
+    process.env.FLOW_RECONCILIATION_ENABLED = 'false';
+
+    const reconcile = jest.spyOn(
+      service, 'reconcilePayment',
+    );
+
+    try {
+      await tasksService.handlePaymentReconciliation();
+
+      expect(reconcile).not.toHaveBeenCalled();
+    } finally {
+      reconcile.mockRestore();
+
+      if (previous === undefined) {
+        delete process.env.FLOW_RECONCILIATION_ENABLED;
+      } else {
+        process.env.FLOW_RECONCILIATION_ENABLED = previous;
+      }
+    }
+  });
+
+  it('continua conciliando aunque un intento falle', async () => {
+    const previous =
+      process.env.FLOW_RECONCILIATION_ENABLED;
+
+    process.env.FLOW_RECONCILIATION_ENABLED = 'true';
+
+    const query = jest.fn().mockResolvedValue([
+      { id: 101 },
+      { id: 102 },
+      { id: 103 },
+    ]);
+
+    const task = new TasksService(
+      { manager: { query } } as any,
+      alerts as any,
+      service,
+    );
+
+    const reconcile = jest.spyOn(
+      service, 'reconcilePayment',
+    ).mockResolvedValue({
+      message: 'OK',
+      state: 'pending',
+    }).mockRejectedValueOnce(
+      new Error('Error simulado'),
+    );
+
+    try {
+      await task.handlePaymentReconciliation();
+
+      expect(reconcile).toHaveBeenCalledTimes(3);
+      expect(reconcile).toHaveBeenCalledWith(101);
+      expect(reconcile).toHaveBeenCalledWith(102);
+      expect(reconcile).toHaveBeenCalledWith(103);
+
+      expect(query.mock.calls[0][0])
+        .toContain('LIMIT 10');
+    } finally {
+      reconcile.mockRestore();
+
+      if (previous === undefined) {
+        delete process.env.FLOW_RECONCILIATION_ENABLED;
+      } else {
+        process.env.FLOW_RECONCILIATION_ENABLED = previous;
+      }
+    }
+  });
+
+  it('impide ejecuciones simultaneas de conciliacion', async () => {
+    const previous =
+      process.env.FLOW_RECONCILIATION_ENABLED;
+
+    process.env.FLOW_RECONCILIATION_ENABLED = 'true';
+
+    const query = jest.fn().mockResolvedValue([
+      { id: 201 },
+    ]);
+
+    const task = new TasksService(
+      { manager: { query } } as any,
+      alerts as any,
+      service,
+    );
+
+    const reconcile = jest.spyOn(
+      service, 'reconcilePayment',
+    ).mockImplementation(async () => {
+      await new Promise(resolve => setTimeout(resolve, 30));
+
+      return {
+        message: 'OK',
+        state: 'pending',
+      };
+    });
+
+    try {
+      await Promise.all([
+        task.handlePaymentReconciliation(),
+        task.handlePaymentReconciliation(),
+        task.handlePaymentReconciliation(),
+      ]);
+
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(reconcile).toHaveBeenCalledTimes(1);
+    } finally {
+      reconcile.mockRestore();
+
+      if (previous === undefined) {
+        delete process.env.FLOW_RECONCILIATION_ENABLED;
+      } else {
+        process.env.FLOW_RECONCILIATION_ENABLED = previous;
+      }
+    }
+  });
+
 });
