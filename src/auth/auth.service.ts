@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
-import * as crypto from 'crypto';
+import * as crypto from 'node:crypto';
 import { RegisterFromGuestDto } from './dto/register-from-guest.dto';
 import { InjectRepository } from '@nestjs/typeorm';
 import { PaymentService } from 'src/payment/payment.service';

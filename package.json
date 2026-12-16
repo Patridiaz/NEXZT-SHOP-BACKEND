@@ -37,11 +37,8 @@
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.2",
     "cookie-parser": "^1.4.7",
-    "crypto": "^1.0.1",
     "dotenv": "^17.2.1",
     "exceljs": "^4.4.0",
-    "mercadopago": "^2.8.0",
-    "mysql2": "^3.15.0",
     "nodemailer": "^7.0.12",
     "passport": "^0.7.0",
     "passport-jwt": "^4.0.1",
@@ -50,7 +47,6 @@
     "pg": "^8.16.3",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2",
-    "transbank-sdk": "^6.1.0",
     "typeorm": "^0.3.27"
   },
   "devDependencies": {
@@ -64,7 +60,6 @@
     "@types/exceljs": "^0.5.3",
     "@types/express": "^5.0.0",
     "@types/jest": "^30.0.0",
-    "@types/mercadopago": "^1.5.11",
     "@types/multer": "^2.0.0",
     "@types/node": "^22.17.2",
     "@types/nodemailer": "^7.0.4",
