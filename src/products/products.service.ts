@@ -435,26 +435,79 @@ export class ProductService {
  * ✅ 3. NUEVO MÉTODO para descontar el stock
  * Utiliza una transacción para asegurar la consistencia de los datos.
  */
-  async deductStock(items: OrderItem[]): Promise<void> {
-    const affectedProductIds: number[] = [];
-    for (const item of items) {
-      if (item.product) {
-        affectedProductIds.push(item.product.id);
-        await this.kardexService.registerMovement({
-          productId: item.product.id,
-          movementType: KardexMovementType.SALIDA_VENTA,
-          quantity: item.quantity,
-          reference: 'Venta Tienda Online',
-          notes: `Descuento automático por compra de ${item.quantity} un.`,
+  async deductStock(
+    items: OrderItem[],
+    manager?: EntityManager,
+    reference = 'Venta Tienda Online',
+  ): Promise<void> {
+    if (!manager) {
+      await this.entityManager.transaction(
+        transactionalManager =>
+          this.deductStock(
+            items,
+            transactionalManager,
+            reference,
+          ),
+      );
+
+      const productIds = items.map(item => item.product.id);
+
+      await this.stockAlertsService
+        .checkAndAlert(productIds)
+        .catch(() => {
+          console.error('Error evaluando alertas de stock');
         });
-      }
+
+      return;
     }
 
-    if (affectedProductIds.length > 0) {
-      // Verificar y enviar alertas de stock mínimo y límite de compra web si corresponde
-      this.stockAlertsService.checkAndAlert(affectedProductIds).catch((err) => {
-        console.error('Error evaluando alertas de stock post-venta online:', err);
-      });
+    if (!manager.queryRunner?.isTransactionActive) {
+      throw new Error('Se requiere una transaccion activa');
+    }
+
+    const quantities = new Map<number, number>();
+
+    for (const item of items) {
+      if (
+        !item.product ||
+        !Number.isSafeInteger(item.quantity) ||
+        item.quantity <= 0
+      ) {
+        throw new Error('Item de inventario invalido');
+      }
+
+      const productId = item.product.id;
+      const quantity =
+        (quantities.get(productId) || 0) + item.quantity;
+
+      if (!Number.isSafeInteger(quantity)) {
+        throw new Error('Cantidad acumulada invalida');
+      }
+
+      quantities.set(productId, quantity);
+    }
+
+    if (quantities.size === 0) {
+      throw new Error('No existen productos para descontar');
+    }
+
+    const entries = [...quantities.entries()]
+      .sort(([a], [b]) => a - b);
+
+    for (const [productId, quantity] of entries) {
+      await this.kardexService.registerMovement(
+        {
+          productId,
+          movementType: KardexMovementType.SALIDA_VENTA,
+          quantity,
+          reference,
+          notes: 'Descuento automatico por venta online',
+        },
+        {
+          preserveProductCost: true,
+          manager,
+        },
+      );
     }
   }
 

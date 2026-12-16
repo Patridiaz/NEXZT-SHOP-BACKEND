@@ -4,7 +4,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Order, OrderStatus } from 'src/orders/order.entity';
 import { PaymentTransaction } from './PaymentTransaction.entity';
-import * as crypto from 'crypto';
+import { buildSignature } from './flow.utils';
 import { ProductService } from 'src/products/products.service';
 import { MailService } from 'src/mail/mail.service';
 
@@ -24,11 +24,7 @@ export class PaymentService {
   ) { }
 
   private buildSignature(params: Record<string, string>): string {
-    const sortedKeys = Object.keys(params).sort();
-    const stringToSign = sortedKeys.map(key => `${key}=${params[key]}`).join('&');
-
-
-    return crypto.createHmac('sha256', this.secretKey).update(stringToSign).digest('hex');
+    return buildSignature(params, this.secretKey);
   }
 
   async createPayment(orderId: number) {

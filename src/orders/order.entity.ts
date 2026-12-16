@@ -49,6 +49,22 @@ export class Order {
   @Column({ type: 'varchar', nullable: true })
   guestEmail: string | null;
 
+  @Column({
+    type: 'varchar',
+    length: 64,
+    nullable: true,
+    select: false,
+  })
+  guestAccessTokenHash: string | null;
+
+  @Column({
+    type: 'timestamptz',
+    nullable: true,
+    select: false,
+  })
+  guestAccessExpiresAt: Date | null;
+
+
   // Canal de venta (WEB o POS)
   @Column({ type: 'varchar', default: 'WEB' })
   channel: string;
