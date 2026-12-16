@@ -1605,7 +1605,7 @@ integration('Integracion de pagos PostgreSQL', () => {
 
     const result = await products.update(
       f.productId,
-      { stock: 15 },
+      { stock: 15, expectedStock: 10 },
     );
 
     expect(result.stock).toBe(15);
@@ -1623,7 +1623,7 @@ integration('Integracion de pagos PostgreSQL', () => {
 
     const result = await products.update(
       f.productId,
-      { stock: 4 },
+      { stock: 4, expectedStock: 10 },
     );
 
     expect(result.stock).toBe(4);
@@ -1640,7 +1640,7 @@ integration('Integracion de pagos PostgreSQL', () => {
     const f = await fixture(10);
 
     await expect(
-      products.update(f.productId, { stock: -1 }),
+      products.update(f.productId, { stock: -1, expectedStock: 10 }),
     ).rejects.toThrow();
 
     const current = await snapshot(f);
@@ -1664,6 +1664,7 @@ integration('Integracion de pagos PostgreSQL', () => {
       await expect(
         products.update(f.productId, {
           stock: 20,
+          expectedStock: 10,
           name: 'Nombre que debe revertirse',
           price: 9999,
         }),
@@ -2095,6 +2096,118 @@ integration('Integracion de pagos PostgreSQL', () => {
       .findOneByOrFail({ code: row.code });
 
     expect(product.imageUrl).toBe(imageUrl);
+  });
+
+
+  it('rechaza ajuste sin expectedStock', async () => {
+    const f = await fixture(10);
+
+    await expect(
+      products.update(f.productId, {
+        stock: 15,
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(10);
+    expect(current.movements).toHaveLength(0);
+  });
+
+  it('rechaza ajuste con stock desactualizado', async () => {
+    const f = await fixture(10);
+
+    await expect(
+      products.update(f.productId, {
+        stock: 15,
+        expectedStock: 12,
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(10);
+    expect(current.movements).toHaveLength(0);
+  });
+
+  it('rechaza expectedStock negativo', async () => {
+    const f = await fixture(10);
+
+    await expect(
+      products.update(f.productId, {
+        stock: 15,
+        expectedStock: -1,
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(10);
+    expect(current.movements).toHaveLength(0);
+  });
+
+  it('no genera Kardex si stock permanece igual', async () => {
+    const f = await fixture(10);
+
+    const result = await products.update(
+      f.productId,
+      {
+        stock: 10,
+        expectedStock: 10,
+      },
+    );
+
+    expect(result.stock).toBe(10);
+
+    expect(
+      await adminMovements(f.productId),
+    ).toHaveLength(0);
+  });
+
+  it('protege stock despues de una venta POS', async () => {
+    const { f, seller, dto } = await posFixture(10);
+
+    await ordersService.createPosOrder(dto, seller);
+
+    await expect(
+      products.update(f.productId, {
+        stock: 10,
+        expectedStock: 10,
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+  });
+
+  it('solo permite un ajuste simultaneo con igual stock esperado', async () => {
+    const f = await fixture(10);
+
+    const results = await Promise.allSettled([
+      products.update(f.productId, {
+        stock: 15,
+        expectedStock: 10,
+      }),
+      products.update(f.productId, {
+        stock: 20,
+        expectedStock: 10,
+      }),
+    ]);
+
+    expect(
+      results.filter(r => r.status === 'fulfilled'),
+    ).toHaveLength(1);
+
+    expect(
+      results.filter(r => r.status === 'rejected'),
+    ).toHaveLength(1);
+
+    const current = await snapshot(f);
+
+    expect([15, 20]).toContain(current.product.stock);
+    expect(current.movements).toHaveLength(1);
   });
 
 });

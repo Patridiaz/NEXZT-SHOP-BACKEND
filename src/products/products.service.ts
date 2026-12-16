@@ -332,10 +332,39 @@ export class ProductService {
         throw new BadRequestException('Stock objetivo invalido');
       }
 
+      if (dto.stock !== undefined) {
+        if (targetStock === undefined) {
+          throw new BadRequestException(
+            'Stock objetivo invalido',
+          );
+        }
+
+        if (
+          !Number.isSafeInteger(dto.expectedStock) ||
+          dto.expectedStock! < 0 ||
+          dto.expectedStock! > 2147483647
+        ) {
+          throw new BadRequestException(
+            'expectedStock es obligatorio al modificar stock',
+          );
+        }
+
+        if (dto.expectedStock !== previousStock) {
+          throw new ConflictException({
+            message: 'Stock desactualizado',
+            code: 'STOCK_CONFLICT',
+            expectedStock: dto.expectedStock,
+            currentStock: previousStock,
+          });
+        }
+      }
+
       // 1. Usamos 'preload' para cargar el producto manteniendo el stock previo intacto antes del Kardex
+      const { expectedStock, ...productDto } = dto;
+
       const product = await manager.getRepository(Product).preload({
         id,
-        ...dto,
+        ...productDto,
         stock: previousStock,
         barcode: dto.barcode || existingProduct.barcode || this.generateBarcode(),
       });
