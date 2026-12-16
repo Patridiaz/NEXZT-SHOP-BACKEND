@@ -4,7 +4,12 @@ import { randomUUID } from 'node:crypto';
 import { PaymentService } from './payment.service';
 import { PaymentAccessService } from './payment-access.service';
 import { PaymentTransaction } from './PaymentTransaction.entity';
-import { Order } from '../orders/order.entity';
+import { Order, DeliveryStatus } from '../orders/order.entity';
+import { OrdersService } from '../orders/orders.service';
+import { TasksService } from '../tasks/tasks.service';
+import { Region } from '../locations/region.entity';
+import { Commune } from '../locations/commune.entity';
+import { CreditNote } from '../orders/credit-note.entity';
 import { Product } from '../products/product.entity';
 import { ProductService } from '../products/products.service';
 import { Kardex } from '../kardex/kardex.entity';
@@ -23,10 +28,14 @@ const integration = enabled ? describe : describe.skip;
 integration('Integracion de pagos PostgreSQL', () => {
   let db: DataSource;
   let service: PaymentService;
+  let ordersService: OrdersService;
+  let tasksService: TasksService;
 
   const runId = randomUUID();
   const mail = {
     sendOrderPaidEmail: jest.fn(async () => undefined),
+    sendOrderCancelledEmail: jest.fn(async () => undefined),
+    sendOrderStatusUpdateEmail: jest.fn(async () => undefined),
   };
 
   const alerts = {
@@ -86,6 +95,23 @@ integration('Integracion de pagos PostgreSQL', () => {
       new PaymentAccessService(),
     );
 
+    ordersService = new OrdersService(
+      db.getRepository(Order),
+      {} as any,
+      db.manager,
+      db.getRepository(Region),
+      db.getRepository(Commune),
+      db.getRepository(CreditNote),
+      mail as any,
+      alerts as any,
+    );
+
+    tasksService = new TasksService(
+      db.getRepository(Order),
+      alerts as any,
+      service,
+    );
+
     jest.spyOn(service, 'getPaymentDetails')
       .mockImplementation(async token => {
         const response = responses.get(token);
@@ -106,6 +132,8 @@ integration('Integracion de pagos PostgreSQL', () => {
 
   beforeEach(() => {
     mail.sendOrderPaidEmail.mockClear();
+    mail.sendOrderCancelledEmail.mockClear();
+    mail.sendOrderStatusUpdateEmail.mockClear();
     alerts.checkAndAlert.mockClear();
   });
 
@@ -536,6 +564,153 @@ integration('Integracion de pagos PostgreSQL', () => {
     expect(s.product.stock).toBe(7);
     expect(s.movements).toHaveLength(1);
     expect(mail.sendOrderPaidEmail).toHaveBeenCalledTimes(1);
+  });
+
+
+  it('cancela un pedido sin aumentar inventario', async () => {
+    const f = await fixture();
+
+    await db.query(
+      'DELETE FROM payment_transaction WHERE id = $1',
+      [f.paymentId],
+    );
+
+    const result = await ordersService.cancelOrder(
+      f.orderId,
+      'Cancelacion de prueba',
+      'admin@example.invalid',
+    );
+
+    const s = await snapshot(f);
+
+    expect(result.status).toBe('CANCELADO');
+    expect(result.creditNote).toBeNull();
+    expect(s.product.stock).toBe(10);
+    expect(s.movements).toHaveLength(0);
+    expect(s.order.status).toBe('CANCELADO');
+
+    const notes = await db.getRepository(CreditNote).count({
+      where: { order: { id: f.orderId } },
+    });
+
+    expect(notes).toBe(0);
+  });
+
+  it('rechaza cancelar pedidos con pagos activos', async () => {
+    const f = await fixture();
+
+    await expect(
+      ordersService.cancelOrder(
+        f.orderId,
+        'Cancelacion de prueba',
+        'admin@example.invalid',
+      ),
+    ).rejects.toThrow();
+
+    const s = await snapshot(f);
+
+    expect(s.order.status).toBe('PENDIENTE');
+    expect(s.payment.attemptState).toBe('ACTIVE');
+    expect(s.product.stock).toBe(10);
+    expect(s.movements).toHaveLength(0);
+  });
+
+  it('impide cancelar ventas pagadas sin devolucion', async () => {
+    const f = await fixture();
+
+    await service.confirmPayment({ token: f.token });
+
+    await expect(
+      ordersService.cancelOrder(
+        f.orderId,
+        'Cancelacion de prueba',
+        'admin@example.invalid',
+      ),
+    ).rejects.toThrow();
+
+    const s = await snapshot(f);
+
+    expect(s.order.status).toBe('PAGADO');
+    expect(s.product.stock).toBe(7);
+    expect(s.movements).toHaveLength(1);
+  });
+
+  it('expira pedidos sin cancelar pagos activos', async () => {
+    const unpaid = await fixture();
+    const active = await fixture();
+
+    await db.query(
+      'DELETE FROM payment_transaction WHERE id = $1',
+      [unpaid.paymentId],
+    );
+
+    await db.query(
+      `UPDATE "order"
+       SET "expiresAt" = NOW() - INTERVAL '1 hour'
+       WHERE id IN ($1, $2)`,
+      [unpaid.orderId, active.orderId],
+    );
+
+    await tasksService.handleExpiredOrders();
+
+    const a = await snapshot(unpaid);
+    const b = await snapshot(active);
+
+    expect(a.order.status).toBe('CANCELADO');
+    expect(b.order.status).toBe('PENDIENTE');
+    expect(b.payment.attemptState).toBe('ACTIVE');
+    expect(a.product.stock).toBe(10);
+    expect(b.product.stock).toBe(10);
+    expect(a.movements).toHaveLength(0);
+    expect(b.movements).toHaveLength(0);
+  });
+
+  it('impide despachar pedidos pendientes', async () => {
+    const f = await fixture();
+
+    await expect(
+      ordersService.updateDeliveryStatus(
+        f.orderId,
+        DeliveryStatus.SHIPPED,
+      ),
+    ).rejects.toThrow();
+
+    const s = await snapshot(f);
+
+    expect(s.order.status).toBe('PENDIENTE');
+    expect(s.product.stock).toBe(10);
+    expect(mail.sendOrderStatusUpdateEmail)
+      .not.toHaveBeenCalled();
+  });
+
+  it('permite despachar pedidos pagados', async () => {
+    const f = await fixture();
+
+    await service.confirmPayment({ token: f.token });
+
+    await ordersService.updateDeliveryStatus(
+      f.orderId,
+      DeliveryStatus.SHIPPED,
+    );
+
+    const [order] = await db.query(
+      `SELECT status, "deliveryStatus"
+       FROM "order" WHERE id = $1`,
+      [f.orderId],
+    );
+
+    expect(order.status).toBe('PAGADO');
+    expect(order.deliveryStatus).toBe(
+      DeliveryStatus.SHIPPED,
+    );
+
+    expect(mail.sendOrderStatusUpdateEmail)
+      .toHaveBeenCalledTimes(1);
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(7);
+    expect(s.movements).toHaveLength(1);
   });
 
 });
