@@ -24,7 +24,7 @@ export class MailService {
         pass: pass,
       },
       tls: {
-        rejectUnauthorized: false, // Necesario en algunos hostings con cert. autofirmado
+        rejectUnauthorized: true, // Necesario en algunos hostings con cert. autofirmado
       },
     });
 

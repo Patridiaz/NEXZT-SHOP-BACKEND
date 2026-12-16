@@ -13,7 +13,10 @@ async function bootstrap() {
 
   // Configuración de CORS, archivos estáticos, etc.
   app.enableCors({
-    origin: '*', // Permite cualquier origen (para desarrollo)
+   origin: (process.env.CORS_ORIGINS || '')
+    .split(',')
+    .map(origin => origin.trim())
+    .filter(Boolean),
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE',
     credentials: true,
   });
@@ -30,7 +33,7 @@ async function bootstrap() {
   app.use(cookieParser());
 
   const port = process.env.PORT || 3000;
-  await app.listen(port);
+  await app.listen(port, '0.0.0.0');
   console.log(`Application is running on: http://localhost:${port}`);
 }
 bootstrap();

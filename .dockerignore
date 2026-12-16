@@ -1,0 +1,21 @@
+node_modules
+dist
+.git
+.github
+.env
+.env.*
+coverage
+test
+uploads
+backups
+*.log
+*.pem
+*.key
+*.ppk
+diagnostic.txt
+
+# Additional production exclusions
+*.env
+*.dump
+*.sql.gz
+*.backup

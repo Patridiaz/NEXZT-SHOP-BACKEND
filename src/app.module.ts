@@ -32,19 +32,14 @@ import { SubdivisionsModule } from './subdivisions/subdivisions.module';
       imports: [ConfigModule],
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({
-        // ✅ 1. Cambia el tipo de base de datos
-        type: 'postgres',
-
-        // ✅ 2. Lee la URL completa desde una sola variable de entorno
-        url: config.get<string>('DATABASE_URL'),
-
-        // ✅ 3. Añade este bloque para la conexión segura (requerido por Render)
-        ssl: process.env.NODE_ENV === 'production'
-          ? { rejectUnauthorized: false }
-          : false,
-
+       type: 'postgres',
+       url: config.getOrThrow<string>('DATABASE_URL'),
+       ssl: config.get<string>('DB_SSL') === 'true',
         autoLoadEntities: true,
-        synchronize: true, // Ideal para desarrollo, considera migraciones para producción
+        synchronize: false, // Ideal para desarrollo, considera migraciones para producción
+	dropSchema: false,
+	migrationsRun: false,
+	logging: ['error', 'warn'],
       }),
     }),
     UsersModule,
