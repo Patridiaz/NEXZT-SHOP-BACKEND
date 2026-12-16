@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { PaymentService } from './payment.service';
+import { PaymentAccessService } from './payment-access.service';
 import { PaymentController } from './payment.controller';
 import { CheckoutController } from './checkout.controller';
 import { OrdersModule } from '../orders/orders.module'; // importamos el módulo de órdenes
@@ -12,7 +13,7 @@ import { ProductsModule } from 'src/products/products.module';
   imports: [TypeOrmModule.forFeature([Order, PaymentTransaction]),
     OrdersModule,
     ProductsModule
-  ], providers: [PaymentService],
+  ], providers: [PaymentService, PaymentAccessService],
   controllers: [PaymentController, CheckoutController],
   exports: [PaymentService], // exportamos por si otro módulo necesita usarlo
 })

@@ -34,7 +34,7 @@ export enum PaymentAttemptState {
   ['orderId'],
   {
     unique: true,
-    where: `"attemptState" IN ('CREATING', 'ACTIVE', 'UNKNOWN', 'REVIEW')`,
+    where: `"attemptState" IN ('CREATING', 'ACTIVE', 'UNKNOWN')`,
   },
 )
 export class PaymentTransaction {

@@ -1,7 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { PaymentService } from '../payment/payment.service';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, LessThan } from 'typeorm';
+import { Repository } from 'typeorm';
 import { Order, OrderStatus } from '../orders/order.entity';
 import { StockAlertsService } from '../products/stock-alerts.service';
 
@@ -13,23 +14,160 @@ export class TasksService {
     @InjectRepository(Order)
     private readonly orderRepo: Repository<Order>,
     private readonly stockAlertsService: StockAlertsService,
+    private readonly paymentService: PaymentService,
   ) {}
+
+  private reconciliationRunning = false;
+  private reconciliationCursor = 0;
+
+  @Cron('*/5 * * * *')
+  async handlePaymentReconciliation() {
+    if (
+      process.env.FLOW_RECONCILIATION_ENABLED !== 'true' ||
+      !process.env.FLOW_API_KEY ||
+      !process.env.FLOW_SECRET_KEY ||
+      !process.env.FLOW_BASE_URL ||
+      this.reconciliationRunning
+    ) {
+      return;
+    }
+
+    this.reconciliationRunning = true;
+
+    try {
+      const payments = await this.orderRepo.manager.query(
+        `SELECT id
+         FROM payment_transaction
+         WHERE "attemptState" IN (
+           'CREATING',
+           'ACTIVE',
+           'UNKNOWN'
+         )
+         AND "createdAt" < NOW() - INTERVAL '2 minutes'
+         AND id > $1
+         ORDER BY id ASC
+         LIMIT 10`,
+        [this.reconciliationCursor],
+      );
+
+      if (!payments.length) {
+        this.reconciliationCursor = 0;
+        return;
+      }
+
+      let evaluated = 0;
+      let errors = 0;
+
+      for (const payment of payments) {
+        try {
+          await this.paymentService.reconcilePayment(
+            payment.id,
+          );
+          evaluated++;
+        } catch {
+          errors++;
+        } finally {
+          this.reconciliationCursor = payment.id;
+        }
+      }
+
+      this.logger.log(
+        `Conciliacion: ${evaluated} evaluados, ${errors} errores`,
+      );
+
+      if (payments.length < 10) {
+        this.reconciliationCursor = 0;
+      }
+    } catch {
+      this.logger.error(
+        'Error durante conciliacion de pagos',
+      );
+    } finally {
+      this.reconciliationRunning = false;
+    }
+  }
 
   @Cron(CronExpression.EVERY_MINUTE)
   async handleExpiredOrders() {
-    const result = await this.orderRepo.update(
-      {
-        status: OrderStatus.PENDING,
-        expiresAt: LessThan(new Date()),
-      },
-      {
-        status: OrderStatus.CANCELLED,
-      },
-    );
+    try {
+      const cancelled =
+        await this.orderRepo.manager.transaction(
+          async manager => {
+            const orders = await manager
+              .getRepository(Order)
+              .createQueryBuilder('o')
+              .select(['o.id'])
+              .where('o.status = :status', {
+                status: OrderStatus.PENDING,
+              })
+              .andWhere('o.expiresAt < NOW()')
+              .andWhere(`
+                NOT EXISTS (
+                  SELECT 1
+                  FROM payment_transaction pt
+                  WHERE pt."orderId" = o.id
+                  AND (
+                    pt."attemptState" <> 'FAILED'
+                    OR pt."requiresReview" = true
+                    OR pt.status = 'PAGADO'
+                  )
+                )
+              `)
+              .orderBy('o.id', 'ASC')
+              .take(100)
+              .setLock('pessimistic_write')
+              .setOnLocked('skip_locked')
+              .getMany();
 
-    if (result.affected) {
-      this.logger.log(
-        `Ordenes expiradas canceladas: ${result.affected}`,
+            let count = 0;
+
+            for (const order of orders) {
+              const [payment] = await manager.query(
+                `SELECT EXISTS (
+                  SELECT 1
+                  FROM payment_transaction
+                  WHERE "orderId" = $1
+                  AND (
+                    "attemptState" <> 'FAILED'
+                    OR "requiresReview" = true
+                    OR status = 'PAGADO'
+                  )
+                ) AS blocked`,
+                [order.id],
+              );
+
+              if (payment.blocked) {
+                continue;
+              }
+
+              const result = await manager.update(
+                Order,
+                {
+                  id: order.id,
+                  status: OrderStatus.PENDING,
+                },
+                {
+                  status: OrderStatus.CANCELLED,
+                  guestAccessTokenHash: null,
+                  guestAccessExpiresAt: null,
+                },
+              );
+
+              count += result.affected || 0;
+            }
+
+            return count;
+          },
+        );
+
+      if (cancelled > 0) {
+        this.logger.log(
+          `Ordenes expiradas canceladas: ${cancelled}`,
+        );
+      }
+    } catch {
+      this.logger.error(
+        'Error procesando ordenes expiradas',
       );
     }
   }

@@ -65,73 +65,12 @@ export class AuthService {
     };
   }
 
-  async registerFromGuest(dto: RegisterFromGuestDto) {
-    const paymentDetails =
-      await this.paymentService.getPaymentDetails(
-        dto.paymentToken,
-      );
-
-    const matches =
-      paymentDetails.commerceOrder?.match(/^order-(\d+)-/);
-
-    if (!matches?.[1]) {
-      throw new NotFoundException(
-        'Orden no válida en el token de pago.',
-      );
-    }
-
-    const orderId = parseInt(matches[1], 10);
-
-    const order = await this.orderRepo.findOne({
-      where: {
-        id: orderId,
-        userId: IsNull(),
-      },
-    });
-
-    if (!order) {
-      throw new NotFoundException(
-        'No se encontró una orden de invitado válida para este pago.',
-      );
-    }
-
-    const existingUser = await this.userRepo.findOneBy({
-      email: dto.email,
-    });
-
-    if (existingUser) {
-      throw new ConflictException(
-        'Ya existe una cuenta con este correo electrónico.',
-      );
-    }
-
-    const hashedPassword = await bcrypt.hash(
-      dto.password,
-      10,
+  async registerFromGuest(
+    _dto: RegisterFromGuestDto,
+  ) {
+    throw new BadRequestException(
+      'El registro posterior a una compra no esta disponible temporalmente.',
     );
-
-    const newUser = this.userRepo.create({
-      name: dto.name,
-      email: dto.email,
-      password: hashedPassword,
-    });
-
-    await this.userRepo.save(newUser);
-
-    this.mailService
-      .sendWelcomeEmail(newUser.email, newUser.name)
-      .catch(() => {});
-
-    order.user = newUser;
-    order.userId = newUser.id;
-    order.guestEmail = null;
-
-    await this.orderRepo.save(order);
-
-    return {
-      message:
-        'Cuenta creada exitosamente. Ya puedes iniciar sesión.',
-    };
   }
 
   async register(dto: RegisterDto) {
