@@ -8,6 +8,8 @@ import { PaymentAccessService } from './payment-access.service';
 import { PaymentTransaction } from './PaymentTransaction.entity';
 import { Order, DeliveryStatus } from '../orders/order.entity';
 import { OrdersService } from '../orders/orders.service';
+import { User, UserRole } from '../users/user.entity';
+import { CreatePosOrderDto } from '../orders/dto/create-order.dto';
 import { TasksService } from '../tasks/tasks.service';
 import { Region } from '../locations/region.entity';
 import { Commune } from '../locations/commune.entity';
@@ -1235,6 +1237,285 @@ integration('Integracion de pagos PostgreSQL', () => {
         process.env.FLOW_RECONCILIATION_ENABLED = previous;
       }
     }
+  });
+
+
+  async function posFixture(
+    stock = 10,
+    role = UserRole.ADMIN,
+    active = true,
+  ) {
+    const f = await fixture(stock);
+
+    const seller = await db.getRepository(User).save({
+      name: 'Vendedor de prueba',
+      email: `${randomUUID()}@example.invalid`,
+      password: 'NOT-A-REAL-PASSWORD',
+      role,
+      isActive: active,
+    });
+
+    const dto: CreatePosOrderDto = {
+      items: [
+        {
+          productId: f.productId,
+          quantity: 3,
+        },
+      ],
+      paymentMethod: 'EFECTIVO',
+      cashReceived: 5000,
+    };
+
+    return { f, seller, dto };
+  }
+
+  it('registra una venta POS en efectivo', async () => {
+    const { f, seller, dto } = await posFixture();
+
+    const result = await ordersService.createPosOrder(
+      dto, seller,
+    );
+
+    const s = await snapshot(f);
+
+    expect(result.channel).toBe('POS');
+    expect(result.status).toBe('PAGADO');
+    expect(result.deliveryStatus).toBe('DELIVERED');
+    expect(result.total).toBe(3000);
+    expect(result.cashReceived).toBe(5000);
+    expect(result.changeGiven).toBe(2000);
+    expect(s.product.stock).toBe(7);
+    expect(s.movements).toHaveLength(1);
+    expect(flowPost).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'DEBITO',
+    'CREDITO',
+    'TRANSFERENCIA',
+  ])('registra una venta POS con %s sin Flow', async method => {
+    const { f, seller, dto } = await posFixture();
+
+    dto.paymentMethod = method;
+
+    const result = await ordersService.createPosOrder(
+      dto, seller,
+    );
+
+    const s = await snapshot(f);
+
+    expect(result.paymentMethod).toBe(method);
+    expect(result.status).toBe('PAGADO');
+    expect(result.cashReceived).toBe(0);
+    expect(result.changeGiven).toBe(0);
+    expect(s.product.stock).toBe(7);
+
+    const payments = await db.query(
+      `SELECT id FROM payment_transaction
+       WHERE "orderId" = $1`,
+      [result.id],
+    );
+
+    expect(payments).toHaveLength(0);
+    expect(flowPost).not.toHaveBeenCalled();
+  });
+
+  it('calcula el vuelto sin confiar en el frontend', async () => {
+    const { seller, dto } = await posFixture();
+
+    dto.changeGiven = 999999;
+
+    const result = await ordersService.createPosOrder(
+      dto, seller,
+    );
+
+    expect(result.changeGiven).toBe(2000);
+  });
+
+  it('rechaza ventas POS con efectivo insuficiente', async () => {
+    const { f, seller, dto } = await posFixture();
+
+    dto.cashReceived = 1000;
+
+    await expect(
+      ordersService.createPosOrder(dto, seller),
+    ).rejects.toThrow();
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(10);
+    expect(s.movements).toHaveLength(0);
+  });
+
+  it('rechaza ventas POS con stock insuficiente', async () => {
+    const { f, seller, dto } = await posFixture(2);
+
+    await expect(
+      ordersService.createPosOrder(dto, seller),
+    ).rejects.toThrow();
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(2);
+    expect(s.movements).toHaveLength(0);
+  });
+
+  it('rechaza productos duplicados en POS', async () => {
+    const { f, seller, dto } = await posFixture();
+
+    dto.items.push({ ...dto.items[0] });
+
+    await expect(
+      ordersService.createPosOrder(dto, seller),
+    ).rejects.toThrow();
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(10);
+    expect(s.movements).toHaveLength(0);
+  });
+
+  it('rechaza precios negativos en POS', async () => {
+    const { f, seller, dto } = await posFixture();
+
+    dto.items[0].price = -1000;
+
+    await expect(
+      ordersService.createPosOrder(dto, seller),
+    ).rejects.toThrow();
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(10);
+    expect(s.movements).toHaveLength(0);
+  });
+
+  it('rechaza cantidades negativas en POS', async () => {
+    const { f, seller, dto } = await posFixture();
+
+    dto.items[0].quantity = -3;
+
+    await expect(
+      ordersService.createPosOrder(dto, seller),
+    ).rejects.toThrow();
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(10);
+    expect(s.movements).toHaveLength(0);
+  });
+
+  it('rechaza vendedores sin rol administrador', async () => {
+    const { f, seller, dto } = await posFixture(
+      10, UserRole.CUSTOMER,
+    );
+
+    await expect(
+      ordersService.createPosOrder(dto, seller),
+    ).rejects.toThrow();
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(10);
+    expect(s.movements).toHaveLength(0);
+  });
+
+  it('rechaza vendedores desactivados', async () => {
+    const { f, seller, dto } = await posFixture(
+      10, UserRole.ADMIN, false,
+    );
+
+    await expect(
+      ordersService.createPosOrder(dto, seller),
+    ).rejects.toThrow();
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(10);
+    expect(s.movements).toHaveLength(0);
+  });
+
+  it('rechaza WEBPAY como metodo de pago POS', async () => {
+    const { f, seller, dto } = await posFixture();
+
+    dto.paymentMethod = 'WEBPAY';
+
+    await expect(
+      ordersService.createPosOrder(dto, seller),
+    ).rejects.toThrow();
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(10);
+    expect(flowPost).not.toHaveBeenCalled();
+  });
+
+  it('no expone credenciales del vendedor POS', async () => {
+    const { seller, dto } = await posFixture();
+
+    const result = await ordersService.createPosOrder(
+      dto, seller,
+    );
+
+    expect(result.seller).toEqual({
+      id: seller.id,
+      name: seller.name,
+    });
+
+    const json = JSON.stringify(result);
+
+    expect(json).not.toContain('password');
+    expect(json).not.toContain('resetPasswordToken');
+    expect(json).not.toContain(seller.password);
+  });
+
+  it('impide sobreventa POS con solicitudes simultaneas', async () => {
+    const { f, seller, dto } = await posFixture(5);
+
+    const results = await Promise.allSettled([
+      ordersService.createPosOrder(dto, seller),
+      ordersService.createPosOrder(dto, seller),
+    ]);
+
+    expect(
+      results.filter(r => r.status === 'fulfilled'),
+    ).toHaveLength(1);
+
+    expect(
+      results.filter(r => r.status === 'rejected'),
+    ).toHaveLength(1);
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(2);
+    expect(s.movements).toHaveLength(1);
+  });
+
+  it('mantiene inventario consistente entre WEB y POS', async () => {
+    const { f, seller, dto } = await posFixture(5);
+
+    const results = await Promise.allSettled([
+      ordersService.createPosOrder(dto, seller),
+      service.confirmPayment({ token: f.token }),
+    ]);
+
+    expect(results[1].status).toBe('fulfilled');
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(2);
+    expect(s.movements).toHaveLength(1);
+
+    if (results[0].status === 'fulfilled') {
+      expect(s.payment.attemptState).toBe('REVIEW');
+      expect(s.payment.requiresReview).toBe(true);
+      expect(s.order.status).toBe('PENDIENTE');
+    } else {
+      expect(s.payment.attemptState).toBe('PROCESSED');
+      expect(s.order.status).toBe('PAGADO');
+    }
+
+    expect(flowPost).not.toHaveBeenCalled();
   });
 
 });

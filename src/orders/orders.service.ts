@@ -16,7 +16,7 @@ import { Commune } from 'src/locations/commune.entity';
 import { MailService } from 'src/mail/mail.service';
 import { StockAlertsService } from 'src/products/stock-alerts.service';
 import * as bcrypt from 'bcrypt';
-import { randomBytes, createHash } from 'node:crypto';
+import { randomBytes, createHash, randomUUID } from 'node:crypto';
 import * as path from 'path';
 import * as fs from 'fs';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -390,107 +390,271 @@ export class OrdersService {
     return this.findOrderById(orderId);
   }
 
-  async createPosOrder(dto: CreatePosOrderDto, cashierUser: User): Promise<Order> {
-    const savedOrder = await this.entityManager.transaction(async transactionalEntityManager => {
-      if (!dto.items || dto.items.length === 0) {
-        throw new BadRequestException('El carrito del POS está vacío.');
-      }
-
-      const orderItems: OrderItem[] = [];
-      let totalAmount = 0;
-
-      for (const itemDto of dto.items) {
-        const product = await transactionalEntityManager.findOne(Product, {
-          where: { id: itemDto.productId },
-          lock: { mode: 'pessimistic_write' },
-        });
-
-        if (!product) {
-          throw new BadRequestException(`Producto con ID ${itemDto.productId} no encontrado.`);
-        }
-
-        if (product.stock < itemDto.quantity) {
-          throw new BadRequestException(`Stock físico insuficiente para '${product.name}' (Disponible: ${product.stock}, Solicitado: ${itemDto.quantity}).`);
-        }
-
-        const unitPrice = itemDto.price !== undefined && itemDto.price !== null
-          ? itemDto.price
-          : ((product.offerPrice && product.offerPrice > 0) ? product.offerPrice : product.price);
-
-        const previousStock = product.stock;
-        const newStock = product.stock - itemDto.quantity;
-
-        // Descontar stock directamente de la tienda física
-        product.stock = newStock;
-        await transactionalEntityManager.save(product);
-
-        // Crear ítem de la orden
-        const orderItem = new OrderItem();
-        orderItem.product = product;
-        orderItem.quantity = itemDto.quantity;
-        orderItem.price = unitPrice;
-        orderItems.push(orderItem);
-
-        totalAmount += Number(unitPrice) * itemDto.quantity;
-
-        // Registrar movimiento en el Kardex
-        const kardex = new Kardex();
-        kardex.product = product;
-        kardex.movementType = KardexMovementType.SALIDA_VENTA;
-        kardex.quantity = itemDto.quantity;
-        kardex.previousStock = previousStock;
-        kardex.newStock = newStock;
-        kardex.unitCost = Number(product.costPrice || 0);
-        kardex.totalValue = Number(unitPrice) * itemDto.quantity;
-        kardex.reference = `VENTA_POS`;
-        kardex.notes = `Venta POS por ${cashierUser.name || cashierUser.email}`;
-        kardex.user = cashierUser;
-        await transactionalEntityManager.save(kardex);
-      }
-
-      const timestampCode = Date.now().toString().slice(-6);
-      const randomCode = Math.floor(Math.random() * 90 + 10);
-      const posOrderCode = `#POS-${timestampCode}${randomCode}`;
-
-      const order = new Order();
-      order.orderCode = posOrderCode;
-      order.items = orderItems;
-      order.total = totalAmount;
-      order.shippingCost = 0;
-      order.status = OrderStatus.PAID;
-      order.deliveryStatus = DeliveryStatus.DELIVERED;
-      order.channel = OrderChannel.POS;
-      order.paymentMethod = (dto.paymentMethod || PaymentMethod.EFECTIVO) as any;
-      order.customerName = dto.customerName || 'Público General';
-      order.customerRut = dto.customerRut || null;
-      order.customerEmail = dto.customerEmail || null;
-      order.customerPhone = dto.customerPhone || null;
-      order.cashReceived = dto.cashReceived || totalAmount;
-      order.changeGiven = dto.changeGiven || 0;
-      order.seller = cashierUser;
-      order.sellerId = cashierUser.id;
-
-      const savedOrder = await transactionalEntityManager.save(order);
-
-      // Actualizar referencia kardex con el número de orden generado
-      await transactionalEntityManager.createQueryBuilder()
-        .update(Kardex)
-        .set({ reference: posOrderCode })
-        .where('reference = :ref AND user_id = :userId', { ref: 'VENTA_POS', userId: cashierUser.id })
-        .execute();
-
-      return savedOrder;
-    });
-
-    // Notificar alertas de stock para los productos vendidos en el POS
-    if (dto.items && dto.items.length > 0) {
-      const posProductIds = dto.items.map((it) => it.productId);
-      this.stockAlertsService.checkAndAlert(posProductIds).catch((err) => {
-        console.error('Error evaluando alertas de stock post-venta POS:', err);
-      });
+  async createPosOrder(
+    dto: CreatePosOrderDto,
+    cashierUser: User,
+  ) {
+    if (
+      !cashierUser ||
+      !Number.isSafeInteger(cashierUser.id) ||
+      cashierUser.id <= 0
+    ) {
+      throw new BadRequestException(
+        'Vendedor no autorizado',
+      );
     }
 
-    return savedOrder;
+    if (
+      !Array.isArray(dto.items) ||
+      dto.items.length === 0 ||
+      dto.items.length > 500
+    ) {
+      throw new BadRequestException(
+        'Carrito POS invalido',
+      );
+    }
+
+    const allowedMethods: string[] = [
+      PaymentMethod.EFECTIVO,
+      PaymentMethod.DEBITO,
+      PaymentMethod.CREDITO,
+      PaymentMethod.TRANSFERENCIA,
+    ];
+
+    if (!allowedMethods.includes(dto.paymentMethod)) {
+      throw new BadRequestException(
+        'Metodo de pago POS invalido',
+      );
+    }
+
+    const ids = new Set<number>();
+
+    for (const item of dto.items) {
+      if (
+        !item ||
+        !Number.isSafeInteger(item.productId) ||
+        item.productId <= 0 ||
+        item.productId > 2147483647 ||
+        !Number.isSafeInteger(item.quantity) ||
+        item.quantity <= 0 ||
+        item.quantity > 10000 ||
+        ids.has(item.productId)
+      ) {
+        throw new BadRequestException(
+          'Producto o cantidad POS invalida',
+        );
+      }
+
+      if (
+        item.price !== undefined &&
+        (
+          !Number.isSafeInteger(item.price) ||
+          item.price <= 0 ||
+          item.price > 99999999
+        )
+      ) {
+        throw new BadRequestException(
+          'Precio POS invalido',
+        );
+      }
+
+      ids.add(item.productId);
+    }
+
+    const items = [...dto.items].sort(
+      (a, b) => a.productId - b.productId,
+    );
+
+    const result = await this.entityManager.transaction(
+      async manager => {
+        const seller = await manager.findOne(User, {
+          where: { id: cashierUser.id },
+          loadEagerRelations: false,
+        });
+
+        if (
+          !seller ||
+          !seller.isActive ||
+          seller.role !== UserRole.ADMIN
+        ) {
+          throw new BadRequestException(
+            'Vendedor no autorizado',
+          );
+        }
+
+        const posOrderCode = '#POS-' + randomUUID();
+        const orderItems: OrderItem[] = [];
+
+        let totalAmount = 0;
+
+        for (const item of items) {
+          const product = await manager.findOne(Product, {
+            where: { id: item.productId },
+            loadEagerRelations: false,
+            lock: { mode: 'pessimistic_write' },
+          });
+
+          if (!product) {
+            throw new BadRequestException(
+              'Producto no encontrado',
+            );
+          }
+
+          if (product.stock < item.quantity) {
+            throw new BadRequestException(
+              'Stock fisico insuficiente',
+            );
+          }
+
+          const regularPrice = Number(product.price);
+          const offerPrice = Number(product.offerPrice || 0);
+
+          const unitPrice = item.price !== undefined
+            ? item.price
+            : (offerPrice > 0 ? offerPrice : regularPrice);
+
+          if (
+            !Number.isSafeInteger(unitPrice) ||
+            unitPrice <= 0 ||
+            unitPrice > 99999999
+          ) {
+            throw new BadRequestException(
+              'Precio de producto invalido',
+            );
+          }
+
+          totalAmount += unitPrice * item.quantity;
+
+          if (
+            !Number.isSafeInteger(totalAmount) ||
+            totalAmount > 99999999
+          ) {
+            throw new BadRequestException(
+              'Total de venta invalido',
+            );
+          }
+
+          const previousStock = product.stock;
+          const newStock = previousStock - item.quantity;
+          const unitCost = Number(product.costPrice || 0);
+
+          if (!Number.isFinite(unitCost) || unitCost < 0) {
+            throw new BadRequestException(
+              'Costo de producto invalido',
+            );
+          }
+
+          product.stock = newStock;
+          await manager.save(product);
+
+          const orderItem = manager.create(OrderItem, {
+            product,
+            quantity: item.quantity,
+            price: unitPrice,
+          });
+
+          orderItems.push(orderItem);
+
+          const movement = manager.create(Kardex, {
+            product,
+            movementType: KardexMovementType.SALIDA_VENTA,
+            quantity: item.quantity,
+            previousStock,
+            newStock,
+            unitCost,
+            totalValue: Number(
+              (unitCost * item.quantity).toFixed(2),
+            ),
+            reference: posOrderCode,
+            notes: 'Venta presencial POS',
+            user: seller,
+          });
+
+          await manager.save(movement);
+        }
+
+        let cashReceived = 0;
+        let changeGiven = 0;
+
+        if (dto.paymentMethod === PaymentMethod.EFECTIVO) {
+          cashReceived = dto.cashReceived ?? totalAmount;
+
+          if (
+            !Number.isSafeInteger(cashReceived) ||
+            cashReceived < totalAmount ||
+            cashReceived > 99999999
+          ) {
+            throw new BadRequestException(
+              'Efectivo recibido insuficiente o invalido',
+            );
+          }
+
+          changeGiven = cashReceived - totalAmount;
+        }
+
+        const order = manager.create(Order, {
+          orderCode: posOrderCode,
+          items: orderItems,
+          total: totalAmount,
+          shippingCost: 0,
+          status: OrderStatus.PAID,
+          deliveryStatus: DeliveryStatus.DELIVERED,
+          channel: OrderChannel.POS,
+          paymentMethod: dto.paymentMethod,
+          customerName: dto.customerName || 'Publico General',
+          customerRut: dto.customerRut || null,
+          customerEmail: dto.customerEmail || null,
+          customerPhone: dto.customerPhone || null,
+          cashReceived,
+          changeGiven,
+          sellerId: seller.id,
+        });
+
+        const saved = await manager.save(order);
+
+        return {
+          id: saved.id,
+          orderCode: saved.orderCode,
+          total: Number(saved.total),
+          status: saved.status,
+          channel: saved.channel,
+          shippingCost: 0,
+          paymentMethod: saved.paymentMethod,
+          deliveryStatus: saved.deliveryStatus,
+          customerName: saved.customerName,
+          customerRut: saved.customerRut,
+          customerEmail: saved.customerEmail,
+          customerPhone: saved.customerPhone,
+          cashReceived,
+          changeGiven,
+          createdAt: saved.createdAt,
+          sellerId: seller.id,
+          seller: {
+            id: seller.id,
+            name: seller.name,
+          },
+          items: saved.items.map(item => ({
+            id: item.id,
+            quantity: item.quantity,
+            price: Number(item.price),
+            product: {
+              id: item.product.id,
+              code: item.product.code,
+              name: item.product.name,
+              imageUrl: item.product.imageUrl,
+            },
+          })),
+        };
+      },
+    );
+
+    this.stockAlertsService
+      .checkAndAlert([...ids])
+      .catch(() => {
+        console.error('Error evaluando alertas POS');
+      });
+
+    return result;
   }
 
   async findAll(channel?: string) {

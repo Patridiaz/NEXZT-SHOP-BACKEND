@@ -14,6 +14,7 @@ import {
   ArrayMinSize,
   ArrayUnique,
   ValidateIf,
+  IsIn,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { IsSecurePassword } from '../../common/validators/password.validator';
@@ -97,12 +98,10 @@ export class PosItemDto {
   @Max(10000)
   quantity: number;
 
-  @IsOptional()
-  @IsNumber({
-    allowNaN: false,
-    allowInfinity: false,
-  })
-  @Min(0)
+  @ValidateIf((_, value) => value !== undefined)
+  @IsInt()
+  @Min(1)
+  @Max(99999999)
   price?: number;
 }
 
@@ -118,9 +117,12 @@ export class CreatePosOrderDto {
   @Type(() => PosItemDto)
   items: PosItemDto[];
 
-  @IsNotEmpty()
-  @IsString()
-  @MaxLength(50)
+  @IsIn([
+    'EFECTIVO',
+    'DEBITO',
+    'CREDITO',
+    'TRANSFERENCIA',
+  ])
   paymentMethod: string;
 
   @IsOptional()
@@ -143,9 +145,10 @@ export class CreatePosOrderDto {
   @MaxLength(30)
   customerPhone?: string;
 
-  @IsOptional()
-  @IsNumber()
+  @ValidateIf((_, value) => value !== undefined)
+  @IsInt()
   @Min(0)
+  @Max(99999999)
   cashReceived?: number;
 
   @IsOptional()
