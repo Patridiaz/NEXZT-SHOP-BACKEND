@@ -1,0 +1,541 @@
+import 'reflect-metadata';
+import { DataSource } from 'typeorm';
+import { randomUUID } from 'node:crypto';
+import { PaymentService } from './payment.service';
+import { PaymentAccessService } from './payment-access.service';
+import { PaymentTransaction } from './PaymentTransaction.entity';
+import { Order } from '../orders/order.entity';
+import { Product } from '../products/product.entity';
+import { ProductService } from '../products/products.service';
+import { Kardex } from '../kardex/kardex.entity';
+import { KardexService } from '../kardex/kardex.service';
+import { Brand } from '../brands/brand.entity';
+import { Edition } from '../editions/edition.entity';
+import { Game } from '../games/game.entity';
+import { Rarity } from '../rarities/rarity.entity';
+import { Subdivision } from '../subdivisions/subdivision.entity';
+
+const enabled =
+  process.env.NEXTZ_PAYMENT_TEST === 'true';
+
+const integration = enabled ? describe : describe.skip;
+
+integration('Integracion de pagos PostgreSQL', () => {
+  let db: DataSource;
+  let service: PaymentService;
+
+  const runId = randomUUID();
+  const mail = {
+    sendOrderPaidEmail: jest.fn(async () => undefined),
+  };
+
+  const alerts = {
+    checkAndAlert: jest.fn(async () => undefined),
+  };
+
+  const responses = new Map<string, any>();
+
+  beforeAll(async () => {
+    if (
+      process.env.NODE_ENV !== 'test' ||
+      process.env.DB_DATABASE !== 'nextz_payment_test' ||
+      process.env.DB_HOST !== '127.0.0.1'
+    ) {
+      throw new Error('Base de pruebas no autorizada');
+    }
+
+    db = new DataSource({
+      type: 'postgres',
+      host: '127.0.0.1',
+      port: 5432,
+      username: 'postgres',
+      password: '',
+      database: 'nextz_payment_test',
+      entities: ['src/**/*.entity.ts'],
+      synchronize: false,
+      migrationsRun: false,
+      dropSchema: false,
+      logging: false,
+    });
+
+    await db.initialize();
+
+    const kardex = new KardexService(
+      db.getRepository(Kardex),
+      db.getRepository(Product),
+      db,
+    );
+
+    const products = new ProductService(
+      db.getRepository(Product),
+      db.getRepository(Brand),
+      db.getRepository(Edition),
+      db.getRepository(Game),
+      db.getRepository(Rarity),
+      db.getRepository(Subdivision),
+      kardex,
+      alerts as any,
+      db.manager,
+    );
+
+    service = new PaymentService(
+      db.getRepository(PaymentTransaction),
+      db.getRepository(Order),
+      products,
+      mail as any,
+      new PaymentAccessService(),
+    );
+
+    jest.spyOn(service, 'getPaymentDetails')
+      .mockImplementation(async token => {
+        const response = responses.get(token);
+
+        if (!response) {
+          throw new Error('Respuesta simulada inexistente');
+        }
+
+        return { ...response };
+      });
+  }, 30000);
+
+  afterAll(async () => {
+    if (db?.isInitialized) {
+      await db.destroy();
+    }
+  });
+
+  beforeEach(() => {
+    mail.sendOrderPaidEmail.mockClear();
+    alerts.checkAndAlert.mockClear();
+  });
+
+  async function fixture(stock = 10, quantity = 3) {
+    const key = randomUUID();
+    const code = `TEST-${key}`;
+    const token = `test-${key}`;
+
+    return db.transaction(async manager => {
+      const [brand] = await manager.query(
+        'INSERT INTO brands (name) VALUES ($1) RETURNING id',
+        [`TEST-${runId}-${key}`],
+      );
+
+      const [product] = await manager.query(
+        `INSERT INTO products
+         (code, name, price, "costPrice", stock, "brandId")
+         VALUES ($1, $2, 1000, 500, $3, $4)
+         RETURNING id`,
+        [code, code, stock, brand.id],
+      );
+
+      const total = quantity * 1000;
+
+      const [order] = await manager.query(
+        `INSERT INTO "order"
+         ("orderCode", total, "guestEmail", "expiresAt")
+         VALUES ($1, $2, $3, NOW() + INTERVAL '30 minutes')
+         RETURNING id`,
+        [code, total, 'test@example.invalid'],
+      );
+
+      await manager.query(
+        `INSERT INTO order_item
+         ("orderId", "productId", quantity, price)
+         VALUES ($1, $2, $3, 1000)`,
+        [order.id, product.id, quantity],
+      );
+
+      const commerceOrder = `order-${order.id}-${key}`;
+      const flowOrder = String(1000000 + order.id);
+
+      const [payment] = await manager.query(
+        `INSERT INTO payment_transaction
+         ("orderId", status, amount, token,
+          "commerceOrder", "flowOrder", currency,
+          "attemptState")
+         VALUES
+         ($1, 'PENDIENTE', $2, $3, $4, $5, 'CLP', 'ACTIVE')
+         RETURNING id`,
+        [order.id, total, token, commerceOrder, flowOrder],
+      );
+
+      responses.set(token, {
+        status: 2,
+        amount: total,
+        currency: 'CLP',
+        commerceOrder,
+        flowOrder: Number(flowOrder),
+      });
+
+      return {
+        code,
+        token,
+        orderId: order.id,
+        productId: product.id,
+        paymentId: payment.id,
+      };
+    });
+  }
+
+  async function snapshot(f: Awaited<ReturnType<typeof fixture>>) {
+    const [product] = await db.query(
+      'SELECT stock FROM products WHERE id = $1',
+      [f.productId],
+    );
+
+    const [order] = await db.query(
+      'SELECT status FROM "order" WHERE id = $1',
+      [f.orderId],
+    );
+
+    const [payment] = await db.query(
+      `SELECT status, "attemptState", "requiresReview"
+       FROM payment_transaction WHERE id = $1`,
+      [f.paymentId],
+    );
+
+    const movements = await db.query(
+      `SELECT quantity, "previousStock", "newStock"
+       FROM kardex WHERE product_id = $1`,
+      [f.productId],
+    );
+
+    return { product, order, payment, movements };
+  }
+
+  it('procesa un pago y descuenta inventario', async () => {
+    const f = await fixture();
+
+    const result = await service.confirmPayment({
+      token: f.token,
+    });
+
+    expect(result.state).toBe('processed');
+
+    const s = await snapshot(f);
+
+    expect(s.order.status).toBe('PAGADO');
+    expect(s.product.stock).toBe(7);
+    expect(s.payment.attemptState).toBe('PROCESSED');
+    expect(s.movements).toHaveLength(1);
+
+    expect(s.movements[0]).toMatchObject({
+      quantity: 3,
+      previousStock: 10,
+      newStock: 7,
+    });
+
+    expect(mail.sendOrderPaidEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('no duplica el descuento al repetir un pago', async () => {
+    const f = await fixture();
+
+    await service.confirmPayment({ token: f.token });
+    await service.confirmPayment({ token: f.token });
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(7);
+    expect(s.movements).toHaveLength(1);
+    expect(mail.sendOrderPaidEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('procesa notificaciones simultaneas una sola vez', async () => {
+    const f = await fixture();
+
+    await Promise.all(
+      Array.from({ length: 5 }, () =>
+        service.confirmPayment({ token: f.token }),
+      ),
+    );
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(7);
+    expect(s.movements).toHaveLength(1);
+    expect(s.payment.attemptState).toBe('PROCESSED');
+    expect(mail.sendOrderPaidEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('detecta un monto incorrecto', async () => {
+    const f = await fixture();
+
+    responses.get(f.token).amount = 1;
+
+    await service.confirmPayment({ token: f.token });
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(10);
+    expect(s.movements).toHaveLength(0);
+    expect(s.payment.requiresReview).toBe(true);
+    expect(s.order.status).toBe('PENDIENTE');
+  });
+
+  it('detecta una moneda incorrecta', async () => {
+    const f = await fixture();
+
+    responses.get(f.token).currency = 'USD';
+
+    await service.confirmPayment({ token: f.token });
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(10);
+    expect(s.payment.requiresReview).toBe(true);
+    expect(s.movements).toHaveLength(0);
+  });
+
+  it('detecta una referencia comercial incorrecta', async () => {
+    const f = await fixture();
+
+    responses.get(f.token).commerceOrder = 'incorrecto';
+
+    await service.confirmPayment({ token: f.token });
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(10);
+    expect(s.payment.requiresReview).toBe(true);
+    expect(s.movements).toHaveLength(0);
+  });
+
+  it('conserva un pago pendiente sin descontar stock', async () => {
+    const f = await fixture();
+
+    responses.get(f.token).status = 1;
+
+    await service.confirmPayment({ token: f.token });
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(10);
+    expect(s.order.status).toBe('PENDIENTE');
+    expect(s.payment.attemptState).toBe('ACTIVE');
+    expect(s.movements).toHaveLength(0);
+  });
+
+  it('procesa un pago rechazado sin modificar stock', async () => {
+    const f = await fixture();
+
+    responses.get(f.token).status = 3;
+
+    await service.confirmPayment({ token: f.token });
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(10);
+    expect(s.payment.attemptState).toBe('FAILED');
+    expect(s.movements).toHaveLength(0);
+  });
+
+  it('registra un pago sin stock suficiente para revision', async () => {
+    const f = await fixture(2, 3);
+
+    await service.confirmPayment({ token: f.token });
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(2);
+    expect(s.payment.status).toBe('PAGADO');
+    expect(s.payment.requiresReview).toBe(true);
+    expect(s.payment.attemptState).toBe('REVIEW');
+    expect(s.order.status).toBe('PENDIENTE');
+    expect(s.movements).toHaveLength(0);
+  });
+
+  it('registra un pago recibido para una orden cancelada', async () => {
+    const f = await fixture();
+
+    await db.query(
+      `UPDATE "order" SET status = 'CANCELADO'
+       WHERE id = $1`,
+      [f.orderId],
+    );
+
+    await service.confirmPayment({ token: f.token });
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(10);
+    expect(s.payment.requiresReview).toBe(true);
+    expect(s.payment.status).toBe('PAGADO');
+    expect(s.order.status).toBe('CANCELADO');
+    expect(s.movements).toHaveLength(0);
+  });
+
+  it('revierte descuentos parciales de varios productos', async () => {
+    const f = await fixture(10, 3);
+
+    const [second] = await db.query(
+      `INSERT INTO products
+       (code, name, price, "costPrice", stock, "brandId")
+       SELECT $1, $1, 1000, 500, 1, "brandId"
+       FROM products WHERE id = $2
+       RETURNING id`,
+      [`TEST-${randomUUID()}`, f.productId],
+    );
+
+    await db.query(
+      `INSERT INTO order_item
+       ("orderId", "productId", quantity, price)
+       VALUES ($1, $2, 3, 1000)`,
+      [f.orderId, second.id],
+    );
+
+    await db.query(
+      'UPDATE "order" SET total = 6000 WHERE id = $1',
+      [f.orderId],
+    );
+
+    await db.query(
+      'UPDATE payment_transaction SET amount = 6000 WHERE id = $1',
+      [f.paymentId],
+    );
+
+    responses.get(f.token).amount = 6000;
+
+    await service.confirmPayment({ token: f.token });
+
+    const s = await snapshot(f);
+
+    const [secondProduct] = await db.query(
+      'SELECT stock FROM products WHERE id = $1',
+      [second.id],
+    );
+
+    const movements = await db.query(
+      'SELECT id FROM kardex WHERE product_id = $1',
+      [second.id],
+    );
+
+    expect(s.product.stock).toBe(10);
+    expect(secondProduct.stock).toBe(1);
+    expect(s.movements).toHaveLength(0);
+    expect(movements).toHaveLength(0);
+    expect(s.payment.attemptState).toBe('REVIEW');
+    expect(s.payment.status).toBe('PAGADO');
+    expect(s.order.status).toBe('PENDIENTE');
+    expect(mail.sendOrderPaidEmail).not.toHaveBeenCalled();
+  });
+
+  it('recupera un pago cuyo token no fue almacenado', async () => {
+    const f = await fixture();
+
+    await db.query(
+      `UPDATE payment_transaction
+       SET token = NULL,
+           "flowOrder" = NULL,
+           "attemptState" = 'UNKNOWN',
+           "requiresReview" = true
+       WHERE id = $1`,
+      [f.paymentId],
+    );
+
+    const result = await service.confirmPayment({
+      token: f.token,
+    });
+
+    const s = await snapshot(f);
+
+    const [payment] = await db.query(
+      `SELECT token, "flowOrder"
+       FROM payment_transaction WHERE id = $1`,
+      [f.paymentId],
+    );
+
+    expect(result.state).toBe('processed');
+    expect(payment.token).toBe(f.token);
+    expect(payment.flowOrder).toBe(
+      String(responses.get(f.token).flowOrder),
+    );
+    expect(s.product.stock).toBe(7);
+    expect(s.movements).toHaveLength(1);
+    expect(s.payment.requiresReview).toBe(false);
+  });
+
+  it('conserva el pago ante una interrupcion de Flow', async () => {
+    const f = await fixture();
+
+    responses.delete(f.token);
+
+    await expect(
+      service.confirmPayment({ token: f.token }),
+    ).rejects.toThrow();
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(10);
+    expect(s.order.status).toBe('PENDIENTE');
+    expect(s.payment.attemptState).toBe('ACTIVE');
+    expect(s.movements).toHaveLength(0);
+    expect(mail.sendOrderPaidEmail).not.toHaveBeenCalled();
+  });
+
+  it('no revierte un pago procesado ante un estado pendiente', async () => {
+    const f = await fixture();
+
+    await service.confirmPayment({ token: f.token });
+
+    responses.get(f.token).status = 1;
+
+    await service.confirmPayment({ token: f.token });
+
+    const s = await snapshot(f);
+
+    expect(s.product.stock).toBe(7);
+    expect(s.order.status).toBe('PAGADO');
+    expect(s.payment.status).toBe('PAGADO');
+    expect(s.payment.attemptState).toBe('PROCESSED');
+    expect(s.movements).toHaveLength(1);
+    expect(mail.sendOrderPaidEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('registra un segundo pago sin duplicar inventario', async () => {
+    const f = await fixture();
+
+    await service.confirmPayment({ token: f.token });
+
+    const token = `test-${randomUUID()}`;
+    const commerceOrder = `order-${f.orderId}-${randomUUID()}`;
+    const flowOrder = 2000000 + f.orderId;
+
+    const [second] = await db.query(
+      `INSERT INTO payment_transaction
+       ("orderId", status, amount, token,
+        "commerceOrder", "flowOrder", currency, "attemptState")
+       VALUES
+       ($1, 'PENDIENTE', 3000, $2, $3, $4, 'CLP', 'ACTIVE')
+       RETURNING id`,
+      [f.orderId, token, commerceOrder, String(flowOrder)],
+    );
+
+    responses.set(token, {
+      status: 2,
+      amount: 3000,
+      currency: 'CLP',
+      commerceOrder,
+      flowOrder,
+    });
+
+    const result = await service.confirmPayment({ token });
+
+    const s = await snapshot(f);
+
+    const [payment] = await db.query(
+      `SELECT status, "attemptState", "requiresReview"
+       FROM payment_transaction WHERE id = $1`,
+      [second.id],
+    );
+
+    expect(result.state).toBe('review');
+    expect(payment.status).toBe('PAGADO');
+    expect(payment.attemptState).toBe('REVIEW');
+    expect(payment.requiresReview).toBe(true);
+    expect(s.product.stock).toBe(7);
+    expect(s.movements).toHaveLength(1);
+    expect(mail.sendOrderPaidEmail).toHaveBeenCalledTimes(1);
+  });
+
+});
