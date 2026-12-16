@@ -1,3 +1,4 @@
+import { loadSafeWorkbook } from '../common/files/safe-workbook';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EntityManager, FindManyOptions, In, Repository } from 'typeorm';
@@ -614,8 +615,7 @@ export class ProductService {
   }
 
   async bulkPreview(fileBuffer: any) {
-    const workbook = new Workbook();
-    await workbook.xlsx.load(fileBuffer);
+    const workbook = await loadSafeWorkbook(fileBuffer);
 
     let worksheet = workbook.getWorksheet('Plantilla Productos');
     if (!worksheet) {
@@ -848,8 +848,7 @@ export class ProductService {
   }
 
   async bulkCreate(fileBuffer: any) {
-    const workbook = new Workbook();
-    await workbook.xlsx.load(fileBuffer);
+    const workbook = await loadSafeWorkbook(fileBuffer);
 
     let worksheet = workbook.getWorksheet('Plantilla Productos');
     if (!worksheet) {

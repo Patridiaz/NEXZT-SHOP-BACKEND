@@ -1,3 +1,4 @@
+import { withValidatedImage } from '../common/files/image-upload';
 import { UseGuards } from '@nestjs/common';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
@@ -23,7 +24,9 @@ export class EventsController {
     @Body() createEventDto: CreateEventDto,
     @UploadedFile() file: Express.Multer.File,
   ) {
-    return this.eventsService.create(createEventDto, file);
+    return withValidatedImage(file, image =>
+      this.eventsService.create(createEventDto, image!),
+    );
   }
   
   @Public()
@@ -46,7 +49,9 @@ export class EventsController {
     @Body() updateEventDto: UpdateEventDto,
     @UploadedFile() file?: Express.Multer.File,
   ) {
-    return this.eventsService.update(id, updateEventDto, file);
+    return withValidatedImage(file, image =>
+      this.eventsService.update(id, updateEventDto, image),
+    );
   }
 
   @UseGuards(RolesGuard)

@@ -1,8 +1,8 @@
 import { BadRequestException } from '@nestjs/common';
 import { MulterOptions } from '@nestjs/platform-express/multer/interfaces/multer-options.interface';
-import { diskStorage } from 'multer';
+import { memoryStorage } from 'multer';
 import { extname } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { MAX_IMAGE_BYTES } from '../common/files/safe-image';
 
 const allowedImages: Record<string, string> = {
   '.jpg': 'image/jpeg',
@@ -13,20 +13,10 @@ const allowedImages: Record<string, string> = {
 };
 
 export const multerOptions: MulterOptions = {
-  storage: diskStorage({
-    destination: './uploads',
-
-    filename: (_req, file, callback) => {
-      const extension = extname(
-        file.originalname,
-      ).toLowerCase();
-
-      callback(null, `${randomUUID()}${extension}`);
-    },
-  }),
+  storage: memoryStorage(),
 
   limits: {
-    fileSize: 5 * 1024 * 1024,
+    fileSize: MAX_IMAGE_BYTES,
     files: 1,
     fields: 50,
     fieldSize: 64 * 1024,
@@ -39,10 +29,7 @@ export const multerOptions: MulterOptions = {
     ).toLowerCase();
 
     if (
-      !Object.prototype.hasOwnProperty.call(
-        allowedImages,
-        extension,
-      ) ||
+      !Object.hasOwn(allowedImages, extension) ||
       allowedImages[extension] !== file.mimetype
     ) {
       return callback(

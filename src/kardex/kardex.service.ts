@@ -156,8 +156,17 @@ export class KardexService {
     page?: number;
     limit?: number;
   }) {
-    const page = query.page && query.page > 0 ? query.page : 1;
-    const limit = query.limit && query.limit > 0 ? query.limit : 15;
+    const page =
+      Number.isSafeInteger(query.page) &&
+      query.page! > 0
+        ? Math.min(query.page!, 100000)
+        : 1;
+
+    const limit =
+      Number.isSafeInteger(query.limit) &&
+      query.limit! > 0
+        ? Math.min(query.limit!, 200)
+        : 15;
     const skip = (page - 1) * limit;
 
     const qb = this.kardexRepository.createQueryBuilder('kardex')

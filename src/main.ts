@@ -23,6 +23,18 @@ async function bootstrap() {
   });
   app.useStaticAssets(join(__dirname, '..', 'uploads'), {
     prefix: '/uploads/',
+    index: false,
+    dotfiles: 'deny',
+    setHeaders: (res) => {
+      res.setHeader(
+        'X-Content-Type-Options',
+        'nosniff',
+      );
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'none'; sandbox",
+      );
+    },
   });
 
   app.useGlobalPipes(new ValidationPipe({

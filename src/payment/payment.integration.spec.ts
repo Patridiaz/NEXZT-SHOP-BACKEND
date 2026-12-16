@@ -1960,4 +1960,39 @@ integration('Integracion de pagos PostgreSQL', () => {
     expect(current.movements).toHaveLength(2);
   });
 
+
+  it('mantiene stock entre carga Excel y venta WEB', async () => {
+    const f = await fixture(10, 3);
+
+    const product = await db.getRepository(Product)
+      .findOneOrFail({
+        where: { id: f.productId },
+        relations: ['brand'],
+      });
+
+    const row = await bulkRow({
+      code: product.code,
+      barcode: product.barcode || '',
+      brandName: product.brand.name,
+      stock: 5,
+      costPrice: 500,
+    });
+
+    const buffer = await bulkWorkbook([row]);
+
+    await Promise.all([
+      products.bulkCreate(buffer),
+      service.confirmPayment({ token: f.token }),
+    ]);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(12);
+    expect(current.movements).toHaveLength(2);
+    expect(current.order.status).toBe('PAGADO');
+    expect(current.payment.attemptState).toBe('PROCESSED');
+    expect(current.payment.requiresReview).toBe(false);
+    expect(flowPost).not.toHaveBeenCalled();
+  });
+
 });

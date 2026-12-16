@@ -1,3 +1,4 @@
+import { withValidatedImage } from '../common/files/image-upload';
 import { Controller, Get, Post, Patch, Delete, Body, Param, UseGuards, ParseIntPipe, UseInterceptors, UploadedFile } from '@nestjs/common';
 import { CarouselService } from './carousel.service';
 import { CreateCarouselDto } from './dto/create-carousel.dto';
@@ -42,7 +43,9 @@ export class CarouselController {
         @UploadedFile() file: Express.Multer.File,
         @Body() dto: CreateCarouselDto
     ) {
-        return this.carouselService.create(dto, file);
+        return withValidatedImage(file, image =>
+            this.carouselService.create(dto, image),
+        );
     }
 
     @Patch(':id')
@@ -54,7 +57,9 @@ export class CarouselController {
         @UploadedFile() file: Express.Multer.File,
         @Body() dto: UpdateCarouselDto
     ) {
-        return this.carouselService.update(id, dto, file);
+        return withValidatedImage(file, image =>
+            this.carouselService.update(id, dto, image),
+        );
     }
 
     @Delete(':id')

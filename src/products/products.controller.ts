@@ -1,18 +1,22 @@
+import { withValidatedImage } from '../common/files/image-upload';
 import { Controller, Get, Post, Body, Param, Patch, Delete, UseInterceptors, UploadedFile, Query, ParseEnumPipe, DefaultValuePipe, ParseIntPipe, NotFoundException, ParseFilePipe, MaxFileSizeValidator, FileTypeValidator, FileValidator, Res, BadRequestException, UseGuards, ForbiddenException, Req } from '@nestjs/common';
 import { CreateProductDto } from './dto/create-product.dto';
 
 export class ExcelFileValidator extends FileValidator {
   isValid(file?: Express.Multer.File): boolean {
     if (!file) return false;
-    const isValidExt = /\.(xlsx|xls)$/i.test(file.originalname);
-    const isValidMime = /(sheet|excel|xlsx|xls|octet-stream|zip)/i.test(file.mimetype);
-    return isValidExt || isValidMime;
+
+    return /\.xlsx$/i.test(file.originalname) &&
+      Buffer.isBuffer(file.buffer) &&
+      file.buffer.length >= 4 &&
+      file.buffer.readUInt32LE(0) === 0x04034b50;
   }
 
   buildErrorMessage(): string {
-    return 'El archivo debe ser un documento Excel válido (.xlsx o .xls).';
+    return 'El archivo debe ser un documento XLSX valido.';
   }
 }
+
 import { UpdateProductDto } from './dto/update-product.dto';
 import { ProductService } from './products.service';
 import { FileInterceptor } from '@nestjs/platform-express';
@@ -45,7 +49,11 @@ export class ProductController {
     @UploadedFile() file: Express.Multer.File,
     @Body() createProductDto: CreateProductDto
   ) {
-    return this.productService.create(createProductDto, file);
+    return withValidatedImage(file, image =>
+      this.productService.create(
+        createProductDto, image!,
+      ),
+    );
   }
 
 
@@ -188,7 +196,11 @@ export class ProductController {
     @UploadedFile() file?: Express.Multer.File,
     @Req() req?: any,
   ) {
-    return this.productService.update(id, updateProductDto, file, req?.user?.id);
+    return withValidatedImage(file, image =>
+      this.productService.update(
+        id, updateProductDto, image, req?.user?.id,
+      ),
+    );
   }
 
   @Delete(':id')
