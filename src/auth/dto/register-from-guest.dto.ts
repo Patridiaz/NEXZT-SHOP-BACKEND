@@ -1,19 +1,27 @@
-import { IsEmail, IsNotEmpty, IsString, MinLength } from 'class-validator';
+import {
+  IsEmail,
+  IsNotEmpty,
+  IsString,
+  MaxLength,
+} from 'class-validator';
+import { IsSecurePassword } from '../../common/validators/password.validator';
 
 export class RegisterFromGuestDto {
   @IsString()
   @IsNotEmpty()
+  @MaxLength(512)
   paymentToken: string;
 
-  @IsString()      // ✅ Añade la validación de string
+  @IsString()
   @IsNotEmpty()
-  name: string;   // ✅ Añade la propiedad 'name'
+  @MaxLength(150)
+  name: string;
 
   @IsEmail()
   @IsNotEmpty()
+  @MaxLength(254)
   email: string;
 
-  @IsString()
-  @MinLength(6, { message: 'La contraseña debe tener al menos 6 caracteres' })
+  @IsSecurePassword()
   password: string;
 }

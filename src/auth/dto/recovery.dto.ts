@@ -1,18 +1,26 @@
-import { IsEmail, IsNotEmpty, IsString, MinLength } from 'class-validator';
+import {
+  IsEmail,
+  IsNotEmpty,
+  IsString,
+  Matches,
+  MaxLength,
+} from 'class-validator';
+import { IsSecurePassword } from '../../common/validators/password.validator';
 
 export class ForgotPasswordDto {
-    @IsEmail()
-    @IsNotEmpty()
-    email: string;
+  @IsEmail()
+  @IsNotEmpty()
+  @MaxLength(254)
+  email: string;
 }
 
 export class ResetPasswordDto {
-    @IsNotEmpty()
-    @IsString()
-    token: string;
+  @IsString()
+  @Matches(/^[a-f0-9]{64}$/, {
+    message: 'El token de recuperación no es válido',
+  })
+  token: string;
 
-    @IsNotEmpty()
-    @IsString()
-    @MinLength(6, { message: 'La contraseña debe tener al menos 6 caracteres' })
-    newPassword: string;
+  @IsSecurePassword()
+  newPassword: string;
 }

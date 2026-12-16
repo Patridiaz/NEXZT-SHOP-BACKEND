@@ -1,3 +1,8 @@
+import { UseGuards } from '@nestjs/common';
+import { RolesGuard } from '../auth/roles.guard';
+import { Roles } from '../auth/roles.decorator';
+import { UserRole } from '../users/user.entity';
+
 import { Controller, Get, Post, Put, Delete, Param, Body, Patch, ParseIntPipe } from '@nestjs/common';
 import { CreateGameDto, UpdateGameDto } from './dto/game.dto';
 import { Game } from './game.entity';
@@ -8,6 +13,8 @@ import { Public } from 'src/auth/public.decorator';
 export class GamesController {
   constructor(private readonly gameService: GamesService) { }
 
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
   @Post()
   create(@Body() dto: CreateGameDto): Promise<Game> {
     return this.gameService.create(dto);
@@ -31,6 +38,8 @@ export class GamesController {
     return this.gameService.findOne(id);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
   @Patch(':id')
   update(
     @Param('id', ParseIntPipe) id: number,
@@ -39,6 +48,8 @@ export class GamesController {
     return this.gameService.update(id, updateGameDto);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
   @Delete(':id')
   remove(@Param('id', ParseIntPipe) id: number): Promise<void> {
     return this.gameService.remove(id);

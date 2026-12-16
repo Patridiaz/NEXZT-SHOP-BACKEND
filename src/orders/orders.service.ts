@@ -231,6 +231,22 @@ export class OrdersService {
     });
   }
 
+  async assertOrderAccess(
+    orderId: number,
+    user: { id: number; role: UserRole },
+  ): Promise<void> {
+    const order = await this.ordersRepo.findOne({
+      where: user?.role === UserRole.ADMIN
+        ? { id: orderId }
+        : { id: orderId, userId: user.id },
+      select: ['id'],
+    });
+
+    if (!order) {
+      throw new NotFoundException('Orden no encontrada');
+    }
+  }
+
   async findOrderById(orderId: number) {
     const order = await this.ordersRepo.findOne({
       where: { id: orderId },

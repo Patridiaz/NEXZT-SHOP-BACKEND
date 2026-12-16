@@ -1,3 +1,8 @@
+import { UseGuards } from '@nestjs/common';
+import { RolesGuard } from '../auth/roles.guard';
+import { Roles } from '../auth/roles.decorator';
+import { UserRole } from '../users/user.entity';
+
 import { Controller, Get, Post, Body, Patch, Param, Delete, UseInterceptors, UploadedFile, ParseIntPipe } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
@@ -11,6 +16,8 @@ import { Public } from 'src/auth/public.decorator';
 export class EventsController {
   constructor(private readonly eventsService: EventsService) {}
 
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
   @Post()
   @UseInterceptors(FileInterceptor('file', {
     storage: diskStorage({
@@ -39,6 +46,8 @@ export class EventsController {
     return this.eventsService.findOne(id);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
   @Patch(':id')
   @UseInterceptors(FileInterceptor('file'))
   update(
@@ -49,6 +58,8 @@ export class EventsController {
     return this.eventsService.update(id, updateEventDto, file);
   }
 
+  @UseGuards(RolesGuard)
+  @Roles(UserRole.ADMIN)
   @Delete(':id')
   remove(@Param('id', ParseIntPipe) id: number) {
     return this.eventsService.remove(id);
