@@ -21,6 +21,19 @@ export class CartService {
   async addItem(data: { userId?: number; guestCartId?: string; productId: number; quantity: number }) {
     const { userId, guestCartId, productId, quantity } = data;
 
+    if (
+      !Number.isSafeInteger(productId) ||
+      productId <= 0 ||
+      productId > 2147483647 ||
+      !Number.isSafeInteger(quantity) ||
+      quantity <= 0 ||
+      quantity > 6
+    ) {
+      throw new BadRequestException(
+        'Producto o cantidad invalida',
+      );
+    }
+
     const product = await this.findProduct(productId);
 
     if (userId) {
@@ -133,7 +146,10 @@ export class CartService {
   }
 
   private async findProduct(id: number): Promise<Product> {
-    const product = await this.productRepo.findOneBy({ id });
+    const product = await this.productRepo.findOneBy({
+      id,
+      isVisible: true,
+    });
     if (!product) {
       throw new NotFoundException(`Producto con ID ${id} no encontrado.`);
     }

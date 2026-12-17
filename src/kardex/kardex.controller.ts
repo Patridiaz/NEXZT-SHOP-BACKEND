@@ -1,3 +1,5 @@
+import { BadRequestException } from '@nestjs/common';
+import { UnauthorizedException } from '@nestjs/common';
 import { Controller, Get, Post, Body, Query, UseGuards, Req } from '@nestjs/common';
 import { KardexService } from './kardex.service';
 import { CreateKardexMovementDto } from './dto/create-kardex-movement.dto';
@@ -14,10 +16,33 @@ export class KardexController {
 
   @Post('movement')
   async registerMovement(@Body() dto: CreateKardexMovementDto, @Req() req: any) {
-    if (!dto.userId && req.user?.id) {
-      dto.userId = req.user.id;
+    const userId = req.user?.id;
+
+    if (
+      !Number.isSafeInteger(userId) ||
+      userId <= 0
+    ) {
+      throw new UnauthorizedException();
     }
-    return this.kardexService.registerMovement(dto);
+
+    const allowedTypes = [
+      KardexMovementType.ENTRADA_COMPRA,
+      KardexMovementType.AJUSTE_POSITIVO,
+      KardexMovementType.AJUSTE_NEGATIVO,
+      KardexMovementType.DEVOLUCION_PROVEEDOR,
+      KardexMovementType.PERDIDA_DANO,
+    ];
+
+    if (!allowedTypes.includes(dto.movementType)) {
+      throw new BadRequestException(
+        'Movimiento reservado para operaciones comerciales',
+      );
+    }
+
+    return this.kardexService.registerMovement({
+      ...dto,
+      userId,
+    });
   }
 
   @Get()

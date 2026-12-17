@@ -1,8 +1,17 @@
-// flow.utils.ts
-import crypto from 'crypto';
+import * as crypto from 'node:crypto';
 
-export function buildSignature(params: Record<string, any>, secretKey: string) {
+export function buildSignature(
+  params: Record<string, string>,
+  secretKey: string,
+): string {
   const keys = Object.keys(params).sort();
-  const str = keys.map(k => `${k}=${params[k]}`).join('');
-  return crypto.createHmac('sha1', secretKey).update(str).digest('hex');
+
+  const stringToSign = keys
+    .map(key => `${key}${params[key]}`)
+    .join('');
+
+  return crypto
+    .createHmac('sha256', secretKey)
+    .update(stringToSign)
+    .digest('hex');
 }

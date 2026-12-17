@@ -39,6 +39,22 @@ export class Order {
   @Column({ type: 'varchar', unique: true, nullable: true })
   orderCode: string;
 
+  @Column({
+    type: 'uuid',
+    nullable: true,
+    select: false,
+  })
+  posRequestId: string | null;
+
+  @Column({
+    type: 'varchar',
+    length: 64,
+    nullable: true,
+    select: false,
+  })
+  posRequestHash: string | null;
+
+
   // ... (Relaciones de User, GuestEmail, etc. siguen igual)
   @ManyToOne(() => User, { nullable: true, onDelete: 'SET NULL' })
   user: User | null;
@@ -48,6 +64,22 @@ export class Order {
 
   @Column({ type: 'varchar', nullable: true })
   guestEmail: string | null;
+
+  @Column({
+    type: 'varchar',
+    length: 64,
+    nullable: true,
+    select: false,
+  })
+  guestAccessTokenHash: string | null;
+
+  @Column({
+    type: 'timestamptz',
+    nullable: true,
+    select: false,
+  })
+  guestAccessExpiresAt: Date | null;
+
 
   // Canal de venta (WEB o POS)
   @Column({ type: 'varchar', default: 'WEB' })

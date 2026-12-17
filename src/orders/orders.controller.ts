@@ -50,10 +50,11 @@ export class OrdersController {
   // La protegemos y en el servicio se debería verificar que el usuario sea el dueño
   @Get(':id')
   @UseGuards(JwtAuthGuard)
-  getOrderById(@Param('id', ParseIntPipe) id: number, @Req() req: Request) {
+  async getOrderById(@Param('id', ParseIntPipe) id: number, @Req() req: Request) {
     const user = req.user as any;
     // En el futuro, podrías crear un método en tu servicio que verifique la propiedad:
     // return this.ordersService.findOrderByIdForUser(id, user.id);
+    await this.ordersService.assertOrderAccess(id, user);
     return this.ordersService.findOrderById(id);
 
   }
@@ -96,7 +97,11 @@ export class OrdersController {
 
   @Get(':id/credit-notes')
   @UseGuards(JwtAuthGuard)
-  async getCreditNotes(@Param('id', ParseIntPipe) id: number) {
+  async getCreditNotes(
+    @Param('id', ParseIntPipe) id: number,
+    @Req() req: Request,
+  ) {
+    await this.ordersService.assertOrderAccess(id, req.user as any);
     return this.ordersService.getCreditNotesByOrder(id);
   }
 
@@ -121,7 +126,9 @@ export class OrdersController {
   async downloadOrderPdf(
     @Param('id', ParseIntPipe) id: number,
     @Res() res: Response,
+    @Req() req: Request,
   ) {
+    await this.ordersService.assertOrderAccess(id, req.user as any);
     const pdfBuffer = await this.ordersService.generateOrderPdf(id);
     res.set({
       'Content-Type': 'application/pdf',

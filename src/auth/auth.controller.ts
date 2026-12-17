@@ -1,7 +1,7 @@
 /* eslint-disable prettier/prettier */
 import { Controller, Post, Body, UnauthorizedException, HttpException, HttpStatus } from '@nestjs/common';
 import { AuthService } from './auth.service';
-import { CreateUserDto } from '../users/dto/create-user.dto';
+import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from '../users/dto/login.dto';
 import { RegisterFromGuestDto } from './dto/register-from-guest.dto';
 import { Public } from './public.decorator';
@@ -17,7 +17,7 @@ export class AuthController {
 
   @Public()
   @Post('register')
-  async register(@Body() dto: CreateUserDto) {
+  async register(@Body() dto: RegisterDto) {
     if (await this.settingsService.getMaintenanceMode()) {
       throw new HttpException(
         {
@@ -51,7 +51,7 @@ export class AuthController {
       );
     }
 
-    return this.authService.login(user as any);
+    return this.authService.login(user);
   }
 
   @Public()

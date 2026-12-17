@@ -1,3 +1,4 @@
+import { ConflictException } from '@nestjs/common';
 import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, EntityManager } from 'typeorm';
@@ -16,6 +17,7 @@ import { Commune } from 'src/locations/commune.entity';
 import { MailService } from 'src/mail/mail.service';
 import { StockAlertsService } from 'src/products/stock-alerts.service';
 import * as bcrypt from 'bcrypt';
+import { randomBytes, createHash, randomUUID } from 'node:crypto';
 import * as path from 'path';
 import * as fs from 'fs';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -35,11 +37,26 @@ export class OrdersService {
     private stockAlertsService: StockAlertsService,
   ) { }
 
-  async createOrder(dto: CreateOrderDto, userId?: number): Promise<Order> {
+  async createOrder(
+    dto: CreateOrderDto,
+    userId?: number,
+  ) {
     return this.entityManager.transaction(async transactionalEntityManager => {
 
       let cartItems: { product: Product; quantity: number }[];
       let user: User | null = null;
+
+      if (!userId && !dto.guestEmail) {
+        throw new BadRequestException(
+          'El correo del comprador es obligatorio',
+        );
+      }
+
+      if (!dto.shippingAddress?.trim()) {
+        throw new BadRequestException(
+          'La direccion de envio es obligatoria',
+        );
+      }
 
       // =================================================================
       // 1. IDENTIFICACIÓN DE USUARIO Y CARGA DE CARRITO
@@ -48,7 +65,7 @@ export class OrdersService {
       // CASO A: Usuario ya logueado (Viene con Token/ID)
       if (userId) {
         user = await transactionalEntityManager.findOneBy(User, { id: userId });
-        if (!user) throw new NotFoundException('Usuario no encontrado.');
+        if (!user || !user.isActive) throw new NotFoundException('Usuario no encontrado.');
 
         // Carga carrito desde base de datos
         const userCart = await transactionalEntityManager.find(CartItem, {
@@ -93,14 +110,66 @@ export class OrdersService {
       // =================================================================
       // 2. VALIDACIÓN DE STOCK
       // =================================================================
+      const groupedItems = new Map<
+        number,
+        { product: Product; quantity: number }
+      >();
+
       for (const item of cartItems) {
-        const product = await transactionalEntityManager.findOne(Product, {
-          where: { id: item.product.id },
-          lock: { mode: 'pessimistic_write' },
+        if (
+          !item.product ||
+          !Number.isSafeInteger(item.quantity) ||
+          item.quantity <= 0
+        ) {
+          throw new BadRequestException(
+            'Cantidad o producto invalido',
+          );
+        }
+
+        const existing = groupedItems.get(item.product.id);
+        const quantity =
+          (existing?.quantity || 0) + item.quantity;
+
+        if (quantity > 10000) {
+          throw new BadRequestException(
+            'Cantidad maxima excedida',
+          );
+        }
+
+        groupedItems.set(item.product.id, {
+          product: item.product,
+          quantity,
         });
+      }
+
+      cartItems = [...groupedItems.values()]
+        .sort((a, b) => a.product.id - b.product.id);
+
+      if (cartItems.length > 200) {
+        throw new BadRequestException(
+          'Demasiados productos en el pedido',
+        );
+      }
+
+      for (const item of cartItems) {
+        const product =
+          await transactionalEntityManager.findOne(Product, {
+            where: { id: item.product.id },
+            loadEagerRelations: false,
+            lock: { mode: 'pessimistic_write' },
+          });
+
         if (!product) {
           throw new BadRequestException(`Producto '${item.product.name}' no encontrado.`);
         }
+
+        if (!product.isVisible) {
+          throw new BadRequestException(
+            'Producto no disponible para venta online',
+          );
+        }
+
+        item.product = product;
 
         if (product.purchaseLimit && item.quantity > product.purchaseLimit) {
           throw new BadRequestException(
@@ -124,8 +193,23 @@ export class OrdersService {
         const orderItem = new OrderItem();
         orderItem.product = item.product;
         orderItem.quantity = item.quantity;
-        orderItem.price = (item.product.offerPrice && item.product.offerPrice > 0)
-          ? item.product.offerPrice : item.product.price;
+        const regularPrice = Number(item.product.price);
+        const offerPrice = Number(item.product.offerPrice || 0);
+
+        if (
+          !Number.isSafeInteger(regularPrice) ||
+          regularPrice <= 0 ||
+          !Number.isSafeInteger(offerPrice) ||
+          offerPrice < 0
+        ) {
+          throw new BadRequestException(
+            'El producto tiene un precio invalido',
+          );
+        }
+
+        orderItem.price = offerPrice > 0
+          ? offerPrice
+          : regularPrice;
         return orderItem;
       });
 
@@ -168,6 +252,16 @@ export class OrdersService {
       order.shippingCost = shippingCost;
       order.total = subtotal + shippingCost;
 
+      if (
+        !Number.isSafeInteger(order.total) ||
+        order.total <= 0 ||
+        order.total > 99999999
+      ) {
+        throw new BadRequestException(
+          'Monto total del pedido invalido',
+        );
+      }
+
       // =================================================================
       // 6. ASIGNAR USUARIO A LA ORDEN
       // =================================================================
@@ -185,6 +279,21 @@ export class OrdersService {
         order.guestEmail = dto.guestEmail!;
       }
 
+      // Credencial para pedidos sin sesion autenticada.
+      const guestAccessToken = !userId
+        ? randomBytes(32).toString('hex')
+        : null;
+
+      if (guestAccessToken) {
+        order.guestAccessTokenHash = createHash('sha256')
+          .update(guestAccessToken)
+          .digest('hex');
+
+        order.guestAccessExpiresAt = new Date(
+          Date.now() + 30 * 60 * 1000,
+        );
+      }
+
       // Guardar Orden
       const savedOrder = await transactionalEntityManager.save(order);
 
@@ -197,7 +306,27 @@ export class OrdersService {
         await transactionalEntityManager.delete(CartItem, { user: { id: userId } });
       }
 
-      return savedOrder;
+      return {
+        id: savedOrder.id,
+        orderCode: savedOrder.orderCode,
+        total: savedOrder.total,
+        shippingCost: savedOrder.shippingCost,
+        status: savedOrder.status,
+        expiresAt: savedOrder.expiresAt,
+        createdAt: savedOrder.createdAt,
+        items: orderItems.map(item => ({
+          product: {
+            id: item.product.id,
+            name: item.product.name,
+            imageUrl: item.product.imageUrl,
+          },
+          quantity: item.quantity,
+          price: item.price,
+        })),
+        ...(guestAccessToken
+          ? { guestAccessToken }
+          : {}),
+      };
     });
   }
 
@@ -231,6 +360,22 @@ export class OrdersService {
     });
   }
 
+  async assertOrderAccess(
+    orderId: number,
+    user: { id: number; role: UserRole },
+  ): Promise<void> {
+    const order = await this.ordersRepo.findOne({
+      where: user?.role === UserRole.ADMIN
+        ? { id: orderId }
+        : { id: orderId, userId: user.id },
+      select: ['id'],
+    });
+
+    if (!order) {
+      throw new NotFoundException('Orden no encontrada');
+    }
+  }
+
   async findOrderById(orderId: number) {
     const order = await this.ordersRepo.findOne({
       where: { id: orderId },
@@ -246,107 +391,343 @@ export class OrdersService {
     return this.findOrderById(orderId);
   }
 
-  async createPosOrder(dto: CreatePosOrderDto, cashierUser: User): Promise<Order> {
-    const savedOrder = await this.entityManager.transaction(async transactionalEntityManager => {
-      if (!dto.items || dto.items.length === 0) {
-        throw new BadRequestException('El carrito del POS está vacío.');
-      }
-
-      const orderItems: OrderItem[] = [];
-      let totalAmount = 0;
-
-      for (const itemDto of dto.items) {
-        const product = await transactionalEntityManager.findOne(Product, {
-          where: { id: itemDto.productId },
-          lock: { mode: 'pessimistic_write' },
-        });
-
-        if (!product) {
-          throw new BadRequestException(`Producto con ID ${itemDto.productId} no encontrado.`);
-        }
-
-        if (product.stock < itemDto.quantity) {
-          throw new BadRequestException(`Stock físico insuficiente para '${product.name}' (Disponible: ${product.stock}, Solicitado: ${itemDto.quantity}).`);
-        }
-
-        const unitPrice = itemDto.price !== undefined && itemDto.price !== null
-          ? itemDto.price
-          : ((product.offerPrice && product.offerPrice > 0) ? product.offerPrice : product.price);
-
-        const previousStock = product.stock;
-        const newStock = product.stock - itemDto.quantity;
-
-        // Descontar stock directamente de la tienda física
-        product.stock = newStock;
-        await transactionalEntityManager.save(product);
-
-        // Crear ítem de la orden
-        const orderItem = new OrderItem();
-        orderItem.product = product;
-        orderItem.quantity = itemDto.quantity;
-        orderItem.price = unitPrice;
-        orderItems.push(orderItem);
-
-        totalAmount += Number(unitPrice) * itemDto.quantity;
-
-        // Registrar movimiento en el Kardex
-        const kardex = new Kardex();
-        kardex.product = product;
-        kardex.movementType = KardexMovementType.SALIDA_VENTA;
-        kardex.quantity = itemDto.quantity;
-        kardex.previousStock = previousStock;
-        kardex.newStock = newStock;
-        kardex.unitCost = Number(product.costPrice || 0);
-        kardex.totalValue = Number(unitPrice) * itemDto.quantity;
-        kardex.reference = `VENTA_POS`;
-        kardex.notes = `Venta POS por ${cashierUser.name || cashierUser.email}`;
-        kardex.user = cashierUser;
-        await transactionalEntityManager.save(kardex);
-      }
-
-      const timestampCode = Date.now().toString().slice(-6);
-      const randomCode = Math.floor(Math.random() * 90 + 10);
-      const posOrderCode = `#POS-${timestampCode}${randomCode}`;
-
-      const order = new Order();
-      order.orderCode = posOrderCode;
-      order.items = orderItems;
-      order.total = totalAmount;
-      order.shippingCost = 0;
-      order.status = OrderStatus.PAID;
-      order.deliveryStatus = DeliveryStatus.DELIVERED;
-      order.channel = OrderChannel.POS;
-      order.paymentMethod = (dto.paymentMethod || PaymentMethod.EFECTIVO) as any;
-      order.customerName = dto.customerName || 'Público General';
-      order.customerRut = dto.customerRut || null;
-      order.customerEmail = dto.customerEmail || null;
-      order.customerPhone = dto.customerPhone || null;
-      order.cashReceived = dto.cashReceived || totalAmount;
-      order.changeGiven = dto.changeGiven || 0;
-      order.seller = cashierUser;
-      order.sellerId = cashierUser.id;
-
-      const savedOrder = await transactionalEntityManager.save(order);
-
-      // Actualizar referencia kardex con el número de orden generado
-      await transactionalEntityManager.createQueryBuilder()
-        .update(Kardex)
-        .set({ reference: posOrderCode })
-        .where('reference = :ref AND user_id = :userId', { ref: 'VENTA_POS', userId: cashierUser.id })
-        .execute();
-
-      return savedOrder;
-    });
-
-    // Notificar alertas de stock para los productos vendidos en el POS
-    if (dto.items && dto.items.length > 0) {
-      const posProductIds = dto.items.map((it) => it.productId);
-      this.stockAlertsService.checkAndAlert(posProductIds).catch((err) => {
-        console.error('Error evaluando alertas de stock post-venta POS:', err);
-      });
+  async createPosOrder(
+    dto: CreatePosOrderDto,
+    cashierUser: User,
+  ) {
+    if (
+      !cashierUser ||
+      !Number.isSafeInteger(cashierUser.id) ||
+      cashierUser.id <= 0
+    ) {
+      throw new BadRequestException(
+        'Vendedor no autorizado',
+      );
     }
 
-    return savedOrder;
+    if (
+      !Array.isArray(dto.items) ||
+      dto.items.length === 0 ||
+      dto.items.length > 500
+    ) {
+      throw new BadRequestException(
+        'Carrito POS invalido',
+      );
+    }
+
+    const allowedMethods: string[] = [
+      PaymentMethod.EFECTIVO,
+      PaymentMethod.DEBITO,
+      PaymentMethod.CREDITO,
+      PaymentMethod.TRANSFERENCIA,
+    ];
+
+    if (!allowedMethods.includes(dto.paymentMethod)) {
+      throw new BadRequestException(
+        'Metodo de pago POS invalido',
+      );
+    }
+
+    if (
+      typeof dto.posRequestId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(dto.posRequestId)
+    ) {
+      throw new BadRequestException(
+        'Identificador de solicitud POS invalido',
+      );
+    }
+
+    const posRequestId = dto.posRequestId.toLowerCase();
+
+    const ids = new Set<number>();
+
+    for (const item of dto.items) {
+      if (
+        !item ||
+        !Number.isSafeInteger(item.productId) ||
+        item.productId <= 0 ||
+        item.productId > 2147483647 ||
+        !Number.isSafeInteger(item.quantity) ||
+        item.quantity <= 0 ||
+        item.quantity > 10000 ||
+        ids.has(item.productId)
+      ) {
+        throw new BadRequestException(
+          'Producto o cantidad POS invalida',
+        );
+      }
+
+      if (
+        item.price !== undefined &&
+        (
+          !Number.isSafeInteger(item.price) ||
+          item.price <= 0 ||
+          item.price > 99999999
+        )
+      ) {
+        throw new BadRequestException(
+          'Precio POS invalido',
+        );
+      }
+
+      ids.add(item.productId);
+    }
+
+    const items = [...dto.items].sort(
+      (a, b) => a.productId - b.productId,
+    );
+
+    const posRequestHash = createHash('sha256')
+      .update(JSON.stringify({
+        sellerId: cashierUser.id,
+        paymentMethod: dto.paymentMethod,
+        customerName: dto.customerName || 'Publico General',
+        customerRut: dto.customerRut || null,
+        customerEmail: dto.customerEmail || null,
+        customerPhone: dto.customerPhone || null,
+        cashReceived:
+          dto.paymentMethod === PaymentMethod.EFECTIVO
+            ? dto.cashReceived ?? null
+            : null,
+        items: items.map(item => ({
+          productId: item.productId,
+          quantity: item.quantity,
+          price: item.price ?? null,
+        })),
+      }))
+      .digest('hex');
+
+    const result = await this.entityManager.transaction(
+      async manager => {
+        const seller = await manager.findOne(User, {
+          where: { id: cashierUser.id },
+          loadEagerRelations: false,
+        });
+
+        if (
+          !seller ||
+          !seller.isActive ||
+          seller.role !== UserRole.ADMIN
+        ) {
+          throw new BadRequestException(
+            'Vendedor no autorizado',
+          );
+        }
+
+        await manager.query(
+          'SELECT pg_advisory_xact_lock(731205, hashtext($1::text))',
+          [posRequestId],
+        );
+
+        const existing = await manager
+          .getRepository(Order)
+          .createQueryBuilder('o')
+          .addSelect('o.posRequestHash')
+          .leftJoinAndSelect('o.items', 'item')
+          .leftJoinAndSelect('item.product', 'product')
+          .where('o.posRequestId = :posRequestId', {
+            posRequestId,
+          })
+          .getOne();
+
+        if (existing) {
+          if (
+            existing.sellerId !== seller.id ||
+            existing.channel !== OrderChannel.POS ||
+            existing.posRequestHash !== posRequestHash
+          ) {
+            throw new ConflictException({
+              message: 'Solicitud POS en conflicto',
+              code: 'POS_REQUEST_CONFLICT',
+            });
+          }
+
+          return { created: false, response: this.toPosResponse(existing, seller) };
+        }
+
+        const posOrderCode = '#POS-' + randomUUID();
+        const orderItems: OrderItem[] = [];
+
+        let totalAmount = 0;
+
+        for (const item of items) {
+          const product = await manager.findOne(Product, {
+            where: { id: item.productId },
+            loadEagerRelations: false,
+            lock: { mode: 'pessimistic_write' },
+          });
+
+          if (!product) {
+            throw new BadRequestException(
+              'Producto no encontrado',
+            );
+          }
+
+          if (product.stock < item.quantity) {
+            throw new BadRequestException(
+              'Stock fisico insuficiente',
+            );
+          }
+
+          const regularPrice = Number(product.price);
+          const offerPrice = Number(product.offerPrice || 0);
+
+          const unitPrice = item.price !== undefined
+            ? item.price
+            : (offerPrice > 0 ? offerPrice : regularPrice);
+
+          if (
+            !Number.isSafeInteger(unitPrice) ||
+            unitPrice <= 0 ||
+            unitPrice > 99999999
+          ) {
+            throw new BadRequestException(
+              'Precio de producto invalido',
+            );
+          }
+
+          totalAmount += unitPrice * item.quantity;
+
+          if (
+            !Number.isSafeInteger(totalAmount) ||
+            totalAmount > 99999999
+          ) {
+            throw new BadRequestException(
+              'Total de venta invalido',
+            );
+          }
+
+          const previousStock = product.stock;
+          const newStock = previousStock - item.quantity;
+          const unitCost = Number(product.costPrice || 0);
+
+          if (!Number.isFinite(unitCost) || unitCost < 0) {
+            throw new BadRequestException(
+              'Costo de producto invalido',
+            );
+          }
+
+          product.stock = newStock;
+          await manager.save(product);
+
+          const orderItem = manager.create(OrderItem, {
+            product,
+            quantity: item.quantity,
+            price: unitPrice,
+          });
+
+          orderItems.push(orderItem);
+
+          const movement = manager.create(Kardex, {
+            product,
+            movementType: KardexMovementType.SALIDA_VENTA,
+            quantity: item.quantity,
+            previousStock,
+            newStock,
+            unitCost,
+            totalValue: Number(
+              (unitCost * item.quantity).toFixed(2),
+            ),
+            reference: posOrderCode,
+            notes: 'Venta presencial POS',
+            user: seller,
+          });
+
+          await manager.save(movement);
+        }
+
+        let cashReceived = 0;
+        let changeGiven = 0;
+
+        if (dto.paymentMethod === PaymentMethod.EFECTIVO) {
+          cashReceived = dto.cashReceived ?? totalAmount;
+
+          if (
+            !Number.isSafeInteger(cashReceived) ||
+            cashReceived < totalAmount ||
+            cashReceived > 99999999
+          ) {
+            throw new BadRequestException(
+              'Efectivo recibido insuficiente o invalido',
+            );
+          }
+
+          changeGiven = cashReceived - totalAmount;
+        }
+
+        const order = manager.create(Order, {
+          orderCode: posOrderCode,
+          posRequestId,
+          posRequestHash,
+          items: orderItems,
+          total: totalAmount,
+          shippingCost: 0,
+          status: OrderStatus.PAID,
+          deliveryStatus: DeliveryStatus.DELIVERED,
+          channel: OrderChannel.POS,
+          paymentMethod: dto.paymentMethod,
+          customerName: dto.customerName || 'Publico General',
+          customerRut: dto.customerRut || null,
+          customerEmail: dto.customerEmail || null,
+          customerPhone: dto.customerPhone || null,
+          cashReceived,
+          changeGiven,
+          sellerId: seller.id,
+        });
+
+        const saved = await manager.save(order);
+
+        return { created: true, response: this.toPosResponse(saved, seller) };
+      },
+    );
+
+    if (result.created) {
+      this.stockAlertsService
+        .checkAndAlert([...ids])
+        .catch(() => {
+          console.error('Error evaluando alertas POS');
+        });
+    }
+
+    return result.response;
+  }
+
+  private toPosResponse(saved: Order, seller: User) {
+    return {
+      id: saved.id,
+      orderCode: saved.orderCode,
+      total: Number(saved.total),
+      status: saved.status,
+      channel: saved.channel,
+      shippingCost: Number(saved.shippingCost),
+      paymentMethod: saved.paymentMethod,
+      deliveryStatus: saved.deliveryStatus,
+      customerName: saved.customerName,
+      customerRut: saved.customerRut,
+      customerEmail: saved.customerEmail,
+      customerPhone: saved.customerPhone,
+      cashReceived: Number(saved.cashReceived),
+      changeGiven: Number(saved.changeGiven),
+      createdAt: saved.createdAt,
+      sellerId: seller.id,
+      seller: {
+        id: seller.id,
+        name: seller.name,
+      },
+      items: [...saved.items]
+        .sort((a, b) => a.id - b.id)
+        .map(item => ({
+          id: item.id,
+          quantity: item.quantity,
+          price: Number(item.price),
+          product: {
+            id: item.product.id,
+            code: item.product.code,
+            name: item.product.name,
+            imageUrl: item.product.imageUrl,
+          },
+        })),
+    };
   }
 
   async findAll(channel?: string) {
@@ -361,85 +742,193 @@ export class OrdersService {
     });
   }
 
-  async updateDeliveryStatus(orderId: number, status: DeliveryStatus): Promise<Order> {
-    const order = await this.ordersRepo.findOne({ where: { id: orderId } });
-    if (!order) throw new NotFoundException('Orden no encontrada');
-    order.deliveryStatus = status;
-    const savedOrder = await this.ordersRepo.save(order);
-
-    // Cargar usuario para obtener email
-    const fullOrder = await this.ordersRepo.findOne({ where: { id: orderId }, relations: ['user'] });
-    const userEmail = fullOrder?.user?.email || fullOrder?.guestEmail;
-    const userName = fullOrder?.user?.name || 'Cliente';
-
-    if (userEmail) {
-      this.mailService.sendOrderStatusUpdateEmail(userEmail, userName, order.orderCode, status).catch(() => { });
+  async updateDeliveryStatus(
+    orderId: number,
+    status: DeliveryStatus,
+  ) {
+    if (!Object.values(DeliveryStatus).includes(status)) {
+      throw new BadRequestException(
+        'Estado de despacho invalido',
+      );
     }
 
-    return savedOrder;
-  }
+    const result = await this.entityManager.transaction(
+      async manager => {
+        const order = await manager.findOne(Order, {
+          where: { id: orderId },
+          loadEagerRelations: false,
+          lock: { mode: 'pessimistic_write' },
+        });
 
-  async cancelOrder(orderId: number, reason: string, adminEmail: string): Promise<CreditNote> {
-    const order = await this.ordersRepo.findOne({
-      where: { id: orderId },
-      relations: ['user', 'items', 'items.product'],
-    });
-
-    if (!order) {
-      throw new NotFoundException(`Orden con ID ${orderId} no encontrada`);
-    }
-
-    if (order.status === OrderStatus.CANCELLED) {
-      throw new BadRequestException(`La orden #${orderId} ya está cancelada`);
-    }
-
-    // 1. Cambiar estado a CANCELADO
-    order.status = OrderStatus.CANCELLED;
-    await this.ordersRepo.save(order);
-
-    // 2. Reponer stock si la orden estaba pagada
-    if (order.items && order.items.length > 0) {
-      for (const item of order.items) {
-        if (item.product) {
-          await this.entityManager.increment(
-            Product,
-            { id: item.product.id },
-            'stock',
-            item.quantity,
+        if (!order) {
+          throw new NotFoundException(
+            'Orden no encontrada',
           );
         }
-      }
+
+        if (order.status !== OrderStatus.PAID) {
+          throw new BadRequestException(
+            'Solo se permite actualizar pedidos pagados',
+          );
+        }
+
+        const changed =
+          order.deliveryStatus !== status;
+
+        const fullOrder = await manager.findOne(Order, {
+          where: { id: orderId },
+          relations: ['user'],
+          loadEagerRelations: false,
+        });
+
+        if (changed) {
+          await manager.update(Order, orderId, {
+            deliveryStatus: status,
+          });
+        }
+
+        return {
+          id: order.id,
+          orderCode: order.orderCode,
+          status: order.status,
+          deliveryStatus: status,
+          changed,
+          email:
+            fullOrder?.user?.email ||
+            order.guestEmail,
+          name:
+            fullOrder?.user?.name || 'Cliente',
+        };
+      },
+    );
+
+    if (result.changed && result.email) {
+      this.mailService.sendOrderStatusUpdateEmail(
+        result.email,
+        result.name,
+        result.orderCode,
+        status,
+      ).catch(() => {});
     }
 
-    // 3. Crear nota de crédito
-    const customerEmail = order.user?.email || order.guestEmail || '';
-    const creditNote = this.creditNoteRepo.create({
-      order,
-      amount: order.total,
-      reason,
-      customerEmail,
-      customerPhone: order.user?.phone || undefined,
-      cancelledBy: adminEmail,
-    });
-    const savedNote = await this.creditNoteRepo.save(creditNote);
+    return {
+      id: result.id,
+      orderCode: result.orderCode,
+      status: result.status,
+      deliveryStatus: result.deliveryStatus,
+    };
+  }
 
-    // Generar código de nota de crédito con prefijo NC-
-    savedNote.noteCode = `NC-${String(savedNote.id).padStart(6, '0')}`;
-    await this.creditNoteRepo.save(savedNote);
+  async cancelOrder(
+    orderId: number,
+    reason: string,
+    adminEmail: string,
+  ) {
+    if (
+      typeof reason !== 'string' ||
+      !reason.trim() ||
+      reason.trim().length > 1000
+    ) {
+      throw new BadRequestException(
+        'Motivo de cancelacion invalido',
+      );
+    }
 
-    // 4. Enviar email de cancelación
-    const userName = order.user?.name || 'Cliente';
-    if (customerEmail) {
+    const result = await this.entityManager.transaction(
+      async manager => {
+        const order = await manager.findOne(Order, {
+          where: { id: orderId },
+          loadEagerRelations: false,
+          lock: { mode: 'pessimistic_write' },
+        });
+
+        if (!order) {
+          throw new NotFoundException(
+            'Orden no encontrada',
+          );
+        }
+
+        if (order.status === OrderStatus.CANCELLED) {
+          throw new BadRequestException(
+            'La orden ya esta cancelada',
+          );
+        }
+
+        if (order.status === OrderStatus.PAID) {
+          throw new BadRequestException(
+            'La venta requiere un proceso de devolucion verificado',
+          );
+        }
+
+        if (order.status !== OrderStatus.PENDING) {
+          throw new BadRequestException(
+            'Estado de orden no valido',
+          );
+        }
+
+        const [payment] = await manager.query(
+          `SELECT EXISTS (
+            SELECT 1
+            FROM payment_transaction
+            WHERE "orderId" = $1
+            AND (
+              "attemptState" <> 'FAILED'
+              OR "requiresReview" = true
+              OR status = 'PAGADO'
+            )
+          ) AS blocked`,
+          [orderId],
+        );
+
+        if (payment.blocked) {
+          throw new BadRequestException(
+            'La orden tiene pagos pendientes de conciliacion',
+          );
+        }
+
+        const fullOrder = await manager.findOne(Order, {
+          where: { id: orderId },
+          relations: ['user'],
+          loadEagerRelations: false,
+        });
+
+        await manager.update(Order, orderId, {
+          status: OrderStatus.CANCELLED,
+          guestAccessTokenHash: null,
+          guestAccessExpiresAt: null,
+        });
+
+        return {
+          id: order.id,
+          orderCode: order.orderCode,
+          total: Number(order.total),
+          status: OrderStatus.CANCELLED,
+          email:
+            fullOrder?.user?.email ||
+            order.guestEmail,
+          name:
+            fullOrder?.user?.name || 'Cliente',
+        };
+      },
+    );
+
+    if (result.email) {
       this.mailService.sendOrderCancelledEmail(
-        customerEmail,
-        userName,
-        order.orderCode,
-        Number(order.total),
-        reason,
-      ).catch(() => { });
+        result.email,
+        result.name,
+        result.orderCode,
+        result.total,
+        reason.trim(),
+      ).catch(() => {});
     }
 
-    return savedNote;
+    return {
+      id: result.id,
+      orderCode: result.orderCode,
+      status: result.status,
+      creditNote: null,
+      message: 'Orden pendiente cancelada',
+    };
   }
 
   async getCreditNotesByOrder(orderId: number): Promise<CreditNote[]> {

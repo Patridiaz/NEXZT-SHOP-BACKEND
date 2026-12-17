@@ -1,3 +1,4 @@
+import { SaleReturnsService } from './sale-returns.service';
 // orders.module.ts
 import { Module } from '@nestjs/common';
 import { OrdersService } from './orders.service';
@@ -20,7 +21,7 @@ import { ProductsModule } from 'src/products/products.module';
     KardexModule,
     ProductsModule,
   ],
-  providers: [OrdersService],
+  providers: [OrdersService, SaleReturnsService],
   controllers: [OrdersController],
   exports: [OrdersService], // <-- IMPORTANTE: exportar el servicio
 })

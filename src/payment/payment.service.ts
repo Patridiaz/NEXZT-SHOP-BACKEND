@@ -1,10 +1,21 @@
 import { Injectable, HttpException, Logger, HttpStatus } from '@nestjs/common';
 import axios from 'axios';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { Repository, In } from 'typeorm';
 import { Order, OrderStatus } from 'src/orders/order.entity';
-import { PaymentTransaction } from './PaymentTransaction.entity';
-import * as crypto from 'crypto';
+import {
+  PaymentTransaction,
+  PaymentAttemptState,
+} from './PaymentTransaction.entity';
+import { PaymentAccessService } from './payment-access.service';
+import { randomUUID } from 'node:crypto';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { buildSignature } from './flow.utils';
 import { ProductService } from 'src/products/products.service';
 import { MailService } from 'src/mail/mail.service';
 
@@ -21,175 +32,916 @@ export class PaymentService {
     @InjectRepository(Order) private orderRepo: Repository<Order>,
     private readonly productService: ProductService,
     private readonly mailService: MailService,
+    private readonly paymentAccessService: PaymentAccessService,
   ) { }
 
   private buildSignature(params: Record<string, string>): string {
-    const sortedKeys = Object.keys(params).sort();
-    const stringToSign = sortedKeys.map(key => `${key}=${params[key]}`).join('&');
-
-
-    return crypto.createHmac('sha256', this.secretKey).update(stringToSign).digest('hex');
+    return buildSignature(params, this.secretKey);
   }
 
-  async createPayment(orderId: number) {
-    this.logger.log(`Iniciando creación de pago para la orden ID: ${orderId}`);
-
-    const order = await this.orderRepo.findOne({ where: { id: orderId }, relations: ['user'] });
-    if (!order) {
-      throw new HttpException(`Orden con ID ${orderId} no encontrada`, HttpStatus.NOT_FOUND);
+  async createPayment(
+    orderId: number,
+    userId?: number,
+    guestAccessToken?: string,
+  ) {
+    if (
+      !this.apiKey ||
+      !this.secretKey ||
+      !this.baseUrl ||
+      !this.confirmUrl ||
+      !process.env.FLOW_RETURN_URL
+    ) {
+      throw new ServiceUnavailableException(
+        'Servicio de pagos no disponible',
+      );
     }
-    if (order.status !== OrderStatus.PENDING) {
-      throw new HttpException(`La orden ${orderId} ya no está pendiente de pago.`, HttpStatus.BAD_REQUEST);
+
+    if (
+      ![
+        'https://www.flow.cl/api',
+        'https://sandbox.flow.cl/api',
+      ].includes(this.baseUrl)
+    ) {
+      throw new ServiceUnavailableException(
+        'Configuracion de pagos invalida',
+      );
     }
 
-    const amount = Math.round(Number(order.total));
-    const commerceOrder = `order-${order.id}-${Date.now()}`;
+    const attempt = await this.orderRepo.manager.transaction(
+      async manager => {
+        const order = await manager.findOne(Order, {
+          where: { id: orderId },
+          loadEagerRelations: false,
+          lock: { mode: 'pessimistic_write' },
+        });
 
-    // ✅ CONSTRUIMOS EL PAYLOAD BASE SIN EL EMAIL
+        if (!order) {
+          throw new NotFoundException('Orden no encontrada');
+        }
+
+        await this.paymentAccessService.assertAccess(
+          manager,
+          orderId,
+          userId,
+          guestAccessToken,
+        );
+
+        if (
+          order.channel !== 'WEB' ||
+          order.status !== OrderStatus.PENDING
+        ) {
+          throw new BadRequestException(
+            'La orden no admite pagos',
+          );
+        }
+
+        if (
+          !order.expiresAt ||
+          order.expiresAt.getTime() <= Date.now()
+        ) {
+          throw new BadRequestException(
+            'La orden ha expirado',
+          );
+        }
+
+        const repo = manager.getRepository(
+          PaymentTransaction,
+        );
+
+        const review = await repo.findOne({
+          where: {
+            orderId,
+            requiresReview: true,
+          },
+          loadEagerRelations: false,
+        });
+
+        if (review) {
+          throw new ConflictException(
+            'La orden tiene pagos pendientes de revision',
+          );
+        }
+
+        const existing = await repo.findOne({
+          where: {
+            orderId,
+            attemptState: In([
+              PaymentAttemptState.CREATING,
+              PaymentAttemptState.ACTIVE,
+              PaymentAttemptState.UNKNOWN,
+              PaymentAttemptState.REVIEW,
+              PaymentAttemptState.PROCESSED,
+            ]),
+          },
+        });
+
+        if (existing) {
+          if (
+            existing.attemptState === PaymentAttemptState.ACTIVE &&
+            existing.token &&
+            existing.paymentUrl
+          ) {
+            return {
+              existing: true as const,
+              paymentUrl: existing.paymentUrl,
+              token: existing.token,
+            };
+          }
+
+          throw new ConflictException(
+            'Existe un pago en proceso o pendiente de revision',
+          );
+        }
+
+        const amount = Number(order.total);
+
+        if (
+          !Number.isSafeInteger(amount) ||
+          amount <= 0 ||
+          amount > 99999999
+        ) {
+          throw new BadRequestException(
+            'Monto de pago invalido',
+          );
+        }
+
+        const fullOrder = await manager.findOne(Order, {
+          where: { id: orderId },
+          relations: ['user'],
+          loadEagerRelations: false,
+        });
+
+        const email =
+          fullOrder?.user?.email || order.guestEmail;
+
+        if (!email) {
+          throw new BadRequestException(
+            'Correo del comprador no disponible',
+          );
+        }
+
+        const transaction = repo.create({
+          orderId,
+          status: OrderStatus.PENDING,
+          amount,
+          currency: 'CLP',
+          commerceOrder: `order-${orderId}-${randomUUID()}`,
+          attemptState: PaymentAttemptState.CREATING,
+        });
+
+        const saved = await repo.save(transaction);
+
+        return {
+          existing: false as const,
+          transactionId: saved.id,
+          commerceOrder: saved.commerceOrder!,
+          amount,
+          email,
+        };
+      },
+    );
+
+    if (attempt.existing) {
+      return {
+        paymentUrl: attempt.paymentUrl,
+        token: attempt.token,
+      };
+    }
+
     const params: Record<string, string> = {
       apiKey: this.apiKey,
-      commerceOrder,
-      subject: `Pago por orden #${order.id}`,
-      amount: String(amount),
+      commerceOrder: attempt.commerceOrder,
+      subject: `Pago por orden #${orderId}`,
+      amount: String(attempt.amount),
+      currency: 'CLP',
+      email: attempt.email,
       urlConfirmation: this.confirmUrl,
       urlReturn: process.env.FLOW_RETURN_URL!,
     };
 
-    // Flow requiere el email del pagador — usamos el del cliente o fallback del .env
-    const customerEmail = order.user?.email || order.guestEmail || process.env.MAIL_USER;
-    params.email = customerEmail!;
-    this.logger.log(`Email usado para Flow: ${customerEmail}`);
-
-    const signature = this.buildSignature(params);
-    const body = new URLSearchParams({ ...params, s: signature }).toString();
-
-    // Validación previa: detectar exactamente qué param falta o es undefined
-    const missingParams = Object.entries(params)
-      .filter(([, v]) => !v || v === 'undefined')
-      .map(([k]) => k);
-
-    if (missingParams.length > 0) {
-      this.logger.error(`Params faltantes o undefined antes de enviar a Flow: ${missingParams.join(', ')}`);
-      throw new HttpException(
-        { message: `Parámetros de pago faltantes: ${missingParams.join(', ')}`, missingParams },
-        HttpStatus.INTERNAL_SERVER_ERROR,
-      );
-    }
-
-    this.logger.log(`Todos los params OK. Enviando a Flow (${this.baseUrl})`);
-
     try {
-      const { data } = await axios.post(`${this.baseUrl}/payment/create`, body, { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
+      const signature = this.buildSignature(params);
 
-      if (!data.token || !data.url) {
-        throw new Error('La respuesta de Flow no fue válida.');
+      const body = new URLSearchParams({
+        ...params,
+        s: signature,
+      }).toString();
+
+      const { data } = await axios.post(
+        `${this.baseUrl}/payment/create`,
+        body,
+        {
+          timeout: 15000,
+          maxRedirects: 0,
+          headers: {
+            'Content-Type':
+              'application/x-www-form-urlencoded',
+          },
+        },
+      );
+
+      if (
+        typeof data?.token !== 'string' ||
+        !/^[a-zA-Z0-9_-]{1,512}$/.test(data.token) ||
+        typeof data.url !== 'string' ||
+        !['number', 'string'].includes(typeof data.flowOrder) ||
+        !/^[1-9][0-9]*$/.test(String(data.flowOrder)) ||
+        !Number.isSafeInteger(Number(data.flowOrder))
+      ) {
+        throw new Error('Respuesta Flow invalida');
       }
 
-      const transaction = this.transactionRepo.create({
-        order,
-        status: OrderStatus.PENDING,
-        amount,
-        token: data.token,
-      });
-      await this.transactionRepo.save(transaction);
-      this.logger.log(`Transacción creada con token: ${data.token}`);
+      const paymentUrl = new URL(data.url);
 
-      return { paymentUrl: `${data.url}?token=${data.token}`, token: data.token };
+      if (
+        paymentUrl.protocol !== 'https:' ||
+        paymentUrl.username ||
+        paymentUrl.password ||
+        paymentUrl.port ||
+        !['www.flow.cl', 'flow.cl', 'sandbox.flow.cl']
+          .includes(paymentUrl.hostname)
+      ) {
+        throw new Error('URL de pago invalida');
+      }
 
-    } catch (err: any) {
-      const flowError = err.response?.data;
-      this.logger.error('Error en createPayment - respuesta completa de Flow:', JSON.stringify(flowError));
-      this.logger.error(`URL: ${this.baseUrl}/payment/create | apiKey: ${this.apiKey?.slice(0, 8)}... | amount: ${amount} | email: ${params.email}`);
-      throw new HttpException(
+      paymentUrl.searchParams.set(
+        'token',
+        data.token,
+      );
+
+      const result = await this.transactionRepo.update(
         {
-          message: flowError?.message || err.message || 'Error al crear el pago en Flow',
-          flowCode: flowError?.code,
-          detail: flowError,
+          id: attempt.transactionId,
+          attemptState: PaymentAttemptState.CREATING,
         },
-        HttpStatus.INTERNAL_SERVER_ERROR,
+        {
+          token: data.token,
+          flowOrder: String(data.flowOrder),
+          paymentUrl: paymentUrl.toString(),
+          attemptState: PaymentAttemptState.ACTIVE,
+        },
+      );
+
+      if (result.affected !== 1) {
+        throw new Error('Estado de intento inesperado');
+      }
+
+      return {
+        paymentUrl: paymentUrl.toString(),
+        token: data.token,
+      };
+    } catch {
+      await this.transactionRepo.update(
+        {
+          id: attempt.transactionId,
+          attemptState: PaymentAttemptState.CREATING,
+        },
+        {
+          attemptState: PaymentAttemptState.UNKNOWN,
+          requiresReview: true,
+          reviewReason: 'Respuesta de creacion no verificable',
+        },
+      );
+
+      this.logger.error(
+        `Intento de pago requiere revision: ${attempt.transactionId}`,
+      );
+
+      throw new ServiceUnavailableException(
+        'No fue posible verificar la creacion del pago. No intentes pagar nuevamente.',
       );
     }
   }
 
   async confirmPayment(body: { token: string }) {
-    this.logger.log(`--- Iniciando Confirmación de Pago para el token: ${body.token} ---`);
-    const { token } = body;
-    if (!token) { return { message: 'OK, no-token' }; }
+    const token = body?.token;
 
-    try {
-      const paymentData = await this.getPaymentDetails(token);
-      const matches = paymentData.commerceOrder?.match(/^order-(\d+)-/);
-      if (!matches || !matches[1]) {
-        throw new Error(`commerceOrder inválido: ${paymentData.commerceOrder}`);
-      }
-      const orderId = parseInt(matches[1], 10);
-      const order = await this.orderRepo.findOne({ where: { id: orderId }, relations: ['items', 'items.product'] });
-
-      if (!order) throw new HttpException(`Orden con ID ${orderId} no encontrada`, HttpStatus.NOT_FOUND);
-      if (order.status === OrderStatus.PAID) {
-        this.logger.log(`La orden ${orderId} ya fue procesada.`);
-        return { message: 'OK, already-processed' };
-      }
-
-      let newStatus: OrderStatus;
-      if (paymentData.status === 2) { // 2 = pagada
-        newStatus = OrderStatus.PAID;
-      } else { // 3 = rechazada, 4 = anulada
-        newStatus = OrderStatus.CANCELLED;
-      }
-
-      this.logger.log(`Nuevo estado para la orden ${orderId}: ${newStatus}`);
-
-      if (newStatus === OrderStatus.PAID && order.status === OrderStatus.PENDING) {
-
-        // ✅ 1. AÑADE ESTA LÍNEA: Descontamos el stock SÓLO si el pago es exitoso.
-        await this.productService.deductStock(order.items);
-        this.logger.log(`Orden ${orderId} pagada. Stock descontado.`);
-
-      } else if (newStatus === OrderStatus.CANCELLED && order.status === OrderStatus.PENDING) {
-
-        // ✅ 2. BORRA ESTA LÍNEA: Ya no reponemos stock, porque nunca se descontó.
-        // await this.productService.replenishStock(order.items); 
-        this.logger.log(`Pago fallido/anulado. No se hace nada con el stock.`);
-      }
-
-      order.status = newStatus;
-      await this.orderRepo.save(order);
-      await this.transactionRepo.update({ token }, { status: newStatus });
-
-      if (newStatus === OrderStatus.PAID) {
-        const userEmail = order.user?.email || order.guestEmail;
-        const userName = order.user?.name || 'Cliente';
-        if (userEmail) {
-          this.mailService.sendOrderPaidEmail(userEmail, userName, order.orderCode, order.total).catch(() => { });
-        }
-      }
-
-      this.logger.log(`--- Confirmación para orden ${orderId} finalizada ---`);
-      return { message: 'OK' };
-    } catch (err) {
-      this.logger.error(`Error crítico en confirmPayment para token ${token}:`, err);
-      // Se lanza el error para que el catch exterior lo maneje.
-      throw err;
+    if (
+      typeof token !== 'string' ||
+      !/^[a-zA-Z0-9_-]{1,512}$/.test(token)
+    ) {
+      throw new BadRequestException(
+        'Token de pago invalido',
+      );
     }
+
+    let local = await this.transactionRepo.findOne({
+      where: { token },
+      loadEagerRelations: false,
+    });
+
+    const paymentData =
+      await this.getPaymentDetails(token);
+
+    if (!local) {
+      local = await this.transactionRepo.findOne({
+        where: {
+          commerceOrder: paymentData.commerceOrder,
+        },
+        loadEagerRelations: false,
+      });
+    }
+
+    if (!local) {
+      throw new NotFoundException(
+        'Transaccion no encontrada',
+      );
+    }
+
+    return this.processVerifiedPayment(
+      local,
+      paymentData,
+      token,
+    );
+  }
+
+  private async processVerifiedPayment(
+    local: PaymentTransaction,
+    paymentData: any,
+    verifiedToken?: string,
+  ) {
+    const result = await this.orderRepo.manager.transaction(
+      async manager => {
+        const order = await manager.findOne(Order, {
+          where: { id: local.orderId },
+          loadEagerRelations: false,
+          lock: { mode: 'pessimistic_write' },
+        });
+
+        if (!order) {
+          throw new NotFoundException(
+            'Orden no encontrada',
+          );
+        }
+
+        const repo = manager.getRepository(
+          PaymentTransaction,
+        );
+
+        const tx = await repo.findOne({
+          where: {
+            id: local.id,
+            orderId: order.id,
+          },
+          lock: { mode: 'pessimistic_write' },
+          loadEagerRelations: false,
+        });
+
+        if (!tx) {
+          throw new NotFoundException(
+            'Transaccion no encontrada',
+          );
+        }
+
+        if (
+          verifiedToken &&
+          tx.token &&
+          tx.token !== verifiedToken
+        ) {
+          throw new BadRequestException(
+            'Token no corresponde a la transaccion',
+          );
+        }
+
+        const matches =
+          tx.commerceOrder === paymentData.commerceOrder &&
+          (
+            tx.flowOrder === String(paymentData.flowOrder) ||
+            (
+              tx.flowOrder === null &&
+              [
+                PaymentAttemptState.CREATING,
+                PaymentAttemptState.UNKNOWN,
+              ].includes(tx.attemptState)
+            )
+          ) &&
+          Number.isSafeInteger(Number(paymentData.flowOrder)) &&
+          Number(paymentData.flowOrder) > 0 &&
+          Number(tx.amount) === Number(paymentData.amount) &&
+          Number(order.total) === Number(tx.amount) &&
+          tx.currency === 'CLP' &&
+          paymentData.currency === 'CLP';
+
+        if (!matches) {
+          tx.requiresReview = true;
+          tx.reviewReason =
+            'Datos de pago no coinciden con la transaccion local';
+
+          if (tx.attemptState !== PaymentAttemptState.PROCESSED) {
+            tx.attemptState = PaymentAttemptState.REVIEW;
+          }
+
+          await repo.save(tx);
+
+          return { state: 'review' as const };
+        }
+
+        if (verifiedToken && !tx.token) {
+          tx.token = verifiedToken;
+        }
+
+        if (
+          tx.attemptState === PaymentAttemptState.PROCESSED
+        ) {
+          await repo.save(tx);
+          return { state: 'already-processed' as const };
+        }
+
+        if (
+          tx.status === OrderStatus.PAID &&
+          paymentData.status !== 2
+        ) {
+          return { state: 'review' as const };
+        }
+
+        if (!tx.flowOrder) {
+          tx.flowOrder = String(paymentData.flowOrder);
+        }
+
+        if (
+          tx.attemptState === PaymentAttemptState.FAILED &&
+          paymentData.status === 1
+        ) {
+          return { state: 'ignored' as const };
+        }
+
+        tx.providerStatus = paymentData.status;
+
+        if (paymentData.status === 1) {
+          await repo.save(tx);
+          return { state: 'pending' as const };
+        }
+
+        if ([3, 4].includes(paymentData.status)) {
+          tx.status = OrderStatus.CANCELLED;
+          tx.attemptState = PaymentAttemptState.FAILED;
+          tx.requiresReview = false;
+          tx.reviewReason = null;
+
+          await repo.save(tx);
+
+          return { state: 'failed' as const };
+        }
+
+        tx.confirmedAt = tx.confirmedAt || new Date();
+        tx.status = OrderStatus.PAID;
+
+        if (
+          order.status !== OrderStatus.PENDING ||
+          order.channel !== 'WEB'
+        ) {
+          tx.attemptState = PaymentAttemptState.REVIEW;
+          tx.requiresReview = true;
+          tx.reviewReason =
+            'Pago recibido para una orden no pendiente';
+
+          await repo.save(tx);
+
+          return { state: 'review' as const };
+        }
+
+        const [otherPayment] = await manager.query(
+          `SELECT EXISTS (
+            SELECT 1
+            FROM payment_transaction
+            WHERE "orderId" = $1
+              AND id <> $2
+              AND (
+                "attemptState" <> 'FAILED'
+                OR "requiresReview" = true
+                OR status = 'PAGADO'
+              )
+          ) AS blocked`,
+          [order.id, tx.id],
+        );
+
+        if (otherPayment.blocked) {
+          tx.attemptState = PaymentAttemptState.REVIEW;
+          tx.requiresReview = true;
+          tx.reviewReason =
+            'Pago recibido con otros intentos pendientes de revision';
+
+          await repo.save(tx);
+
+          return { state: 'review' as const };
+        }
+
+        const fullOrder = await manager.findOne(Order, {
+          where: { id: order.id },
+          relations: [
+            'items',
+            'items.product',
+            'user',
+          ],
+        });
+
+        if (!fullOrder?.items?.length) {
+          tx.attemptState = PaymentAttemptState.REVIEW;
+          tx.requiresReview = true;
+          tx.reviewReason = 'Orden sin productos';
+
+          await repo.save(tx);
+
+          return { state: 'review' as const };
+        }
+
+        await manager.query(
+          'SAVEPOINT payment_inventory',
+        );
+
+        try {
+          await this.productService.deductStock(
+            fullOrder.items,
+            manager,
+            order.orderCode || String(order.id),
+          );
+        } catch {
+          await manager.query(
+            'ROLLBACK TO SAVEPOINT payment_inventory',
+          );
+
+          await manager.query(
+            'RELEASE SAVEPOINT payment_inventory',
+          );
+
+          tx.attemptState = PaymentAttemptState.REVIEW;
+          tx.requiresReview = true;
+          tx.reviewReason =
+            'Pago confirmado; inventario pendiente de revision';
+
+          await repo.save(tx);
+
+          return { state: 'review' as const };
+        }
+
+        await manager.query(
+          'RELEASE SAVEPOINT payment_inventory',
+        );
+
+        await manager.update(
+          Order,
+          order.id,
+          { status: OrderStatus.PAID },
+        );
+
+        tx.attemptState = PaymentAttemptState.PROCESSED;
+        tx.processedAt = new Date();
+        tx.requiresReview = false;
+        tx.reviewReason = null;
+
+        await repo.save(tx);
+
+        return {
+          state: 'processed' as const,
+          email: fullOrder.user?.email ||
+            fullOrder.guestEmail,
+          name: fullOrder.user?.name || 'Cliente',
+          orderCode: order.orderCode,
+          total: Number(order.total),
+          productIds: fullOrder.items.map(
+            item => item.product.id,
+          ),
+        };
+      },
+    );
+
+    if (result.state === 'processed') {
+      await this.productService
+        .checkStockAlerts(result.productIds)
+        .catch(() => {
+          this.logger.warn(
+            'No se pudieron evaluar alertas de stock',
+          );
+        });
+
+      if (result.email) {
+        await this.mailService.sendOrderPaidEmail(
+          result.email,
+          result.name,
+          result.orderCode,
+          result.total,
+        ).catch(() => {
+          this.logger.warn(
+            'No se pudo enviar confirmacion de compra',
+          );
+        });
+      }
+    }
+
+    return {
+      message: 'OK',
+      state: result.state,
+    };
   }
 
   async getPaymentDetails(token: string) {
-    const params = { apiKey: this.apiKey, token };
-    const signature = this.buildSignature(params);
+    if (
+      typeof token !== 'string' ||
+      token.length === 0 ||
+      token.length > 512 ||
+      !/^[a-zA-Z0-9_-]+$/.test(token)
+    ) {
+      throw new BadRequestException(
+        'Token de pago invalido',
+      );
+    }
 
-    const url = new URL(`${this.baseUrl}/payment/getStatus`);
-    url.searchParams.append('apiKey', params.apiKey);
-    url.searchParams.append('token', params.token);
-    url.searchParams.append('s', signature);
+    if (
+      !this.apiKey ||
+      !this.secretKey ||
+      !this.baseUrl
+    ) {
+      throw new ServiceUnavailableException(
+        'Servicio de pagos no disponible',
+      );
+    }
+
+    if (
+      ![
+        'https://www.flow.cl/api',
+        'https://sandbox.flow.cl/api',
+      ].includes(this.baseUrl)
+    ) {
+      throw new ServiceUnavailableException(
+        'Configuracion de pagos invalida',
+      );
+    }
 
     try {
-      const { data } = await axios.get(url.toString());
+      const params = {
+        apiKey: this.apiKey,
+        token,
+      };
+
+      const signature = this.buildSignature(params);
+
+      const url = new URL(
+        `${this.baseUrl}/payment/getStatus`,
+      );
+
+      if (
+        url.protocol !== 'https:' ||
+        url.username ||
+        url.password ||
+        !['www.flow.cl', 'sandbox.flow.cl', 'flow.cl']
+          .includes(url.hostname)
+      ) {
+        throw new Error('Configuracion Flow invalida');
+      }
+
+      url.searchParams.set('apiKey', params.apiKey);
+      url.searchParams.set('token', params.token);
+      url.searchParams.set('s', signature);
+
+      const { data } = await axios.get(
+        url.toString(),
+        {
+          timeout: 15000,
+          maxRedirects: 0,
+        },
+      );
+
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        ![1, 2, 3, 4].includes(data.status) ||
+        typeof data.commerceOrder !== 'string' ||
+        data.flowOrder == null ||
+        typeof data.currency !== 'string' ||
+        !['number', 'string'].includes(typeof data.amount) ||
+        String(data.amount).trim() === '' ||
+        !Number.isFinite(Number(data.amount)) ||
+        Number(data.amount) <= 0
+      ) {
+        throw new Error('Respuesta Flow invalida');
+      }
+
       return data;
-    } catch (err: any) {
-      this.logger.error('Error en getPaymentDetails:', err.response?.data || err.message);
-      throw new HttpException('Error al consultar estado de pago en Flow', HttpStatus.INTERNAL_SERVER_ERROR);
+    } catch {
+      this.logger.error(
+        'No fue posible verificar el estado de un pago',
+      );
+
+      throw new ServiceUnavailableException(
+        'No fue posible consultar el estado del pago',
+      );
     }
+  }
+
+  private async getPaymentByCommerceId(
+    commerceId: string,
+  ) {
+    if (
+      typeof commerceId !== 'string' ||
+      !/^[a-zA-Z0-9_-]{1,100}$/.test(commerceId)
+    ) {
+      throw new BadRequestException(
+        'Referencia comercial invalida',
+      );
+    }
+
+    if (
+      !this.apiKey ||
+      !this.secretKey ||
+      !this.baseUrl
+    ) {
+      throw new ServiceUnavailableException(
+        'Servicio de pagos no disponible',
+      );
+    }
+
+    if (
+      ![
+        'https://www.flow.cl/api',
+        'https://sandbox.flow.cl/api',
+      ].includes(this.baseUrl)
+    ) {
+      throw new ServiceUnavailableException(
+        'Configuracion de pagos invalida',
+      );
+    }
+
+    try {
+      const url = new URL(
+        `${this.baseUrl}/payment/getStatusByCommerceId`,
+      );
+
+      if (
+        url.protocol !== 'https:' ||
+        url.username ||
+        url.password ||
+        url.port ||
+        !['www.flow.cl', 'sandbox.flow.cl', 'flow.cl']
+          .includes(url.hostname)
+      ) {
+        throw new Error('Configuracion Flow invalida');
+      }
+
+      const params = {
+        apiKey: this.apiKey,
+        commerceId,
+      };
+
+      url.searchParams.set('apiKey', params.apiKey);
+      url.searchParams.set('commerceId', commerceId);
+      url.searchParams.set(
+        's',
+        this.buildSignature(params),
+      );
+
+      const { data } = await axios.get(
+        url.toString(),
+        {
+          timeout: 15000,
+          maxRedirects: 0,
+        },
+      );
+
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        ![1, 2, 3, 4].includes(data.status) ||
+        data.commerceOrder !== commerceId ||
+        !Number.isSafeInteger(Number(data.flowOrder)) ||
+        Number(data.flowOrder) <= 0 ||
+        typeof data.currency !== 'string' ||
+        !['number', 'string'].includes(typeof data.amount) ||
+        !Number.isSafeInteger(Number(data.amount)) ||
+        Number(data.amount) <= 0
+      ) {
+        throw new Error('Respuesta Flow invalida');
+      }
+
+      return data;
+    } catch {
+      throw new ServiceUnavailableException(
+        'No fue posible conciliar el pago',
+      );
+    }
+  }
+
+  async reconcilePayment(transactionId: number) {
+    const tx = await this.transactionRepo.findOne({
+      where: { id: transactionId },
+      loadEagerRelations: false,
+    });
+
+    if (!tx) {
+      throw new NotFoundException(
+        'Transaccion no encontrada',
+      );
+    }
+
+    if (
+      tx.attemptState === PaymentAttemptState.PROCESSED ||
+      tx.attemptState === PaymentAttemptState.FAILED ||
+      tx.attemptState === PaymentAttemptState.REVIEW
+    ) {
+      return {
+        message: 'OK',
+        state: 'skipped',
+      };
+    }
+
+    if (
+      tx.attemptState === PaymentAttemptState.CREATING &&
+      Date.now() - tx.createdAt.getTime() < 120000
+    ) {
+      return {
+        message: 'OK',
+        state: 'creating',
+      };
+    }
+
+    if (
+      ![
+        'https://www.flow.cl/api',
+        'https://sandbox.flow.cl/api',
+      ].includes(this.baseUrl)
+    ) {
+      throw new ServiceUnavailableException(
+        'Configuracion de pagos invalida',
+      );
+    }
+
+    if (tx.token) {
+      return this.confirmPayment({
+        token: tx.token,
+      });
+    }
+
+    if (!tx.commerceOrder) {
+      throw new BadRequestException(
+        'Referencia comercial no disponible',
+      );
+    }
+
+    const paymentData =
+      await this.getPaymentByCommerceId(
+        tx.commerceOrder,
+      );
+
+    return this.processVerifiedPayment(
+      tx,
+      paymentData,
+    );
+  }
+
+  async getPublicPaymentStatus(token: string) {
+    if (
+      typeof token !== 'string' ||
+      !/^[a-zA-Z0-9_-]{1,512}$/.test(token)
+    ) {
+      throw new NotFoundException(
+        'Transaccion no encontrada',
+      );
+    }
+
+    const tx = await this.transactionRepo.findOne({
+      where: { token },
+      loadEagerRelations: false,
+    });
+
+    if (!tx) {
+      throw new NotFoundException(
+        'Transaccion no encontrada',
+      );
+    }
+
+    const order = await this.orderRepo.findOne({
+      where: { id: tx.orderId },
+      loadEagerRelations: false,
+    });
+
+    if (!order) {
+      throw new NotFoundException(
+        'Transaccion no encontrada',
+      );
+    }
+
+    let status = 1;
+
+    if (
+      tx.attemptState === PaymentAttemptState.PROCESSED &&
+      tx.status === OrderStatus.PAID &&
+      order.status === OrderStatus.PAID &&
+      !tx.requiresReview &&
+      tx.processedAt
+    ) {
+      status = 2;
+    } else if (
+      tx.attemptState === PaymentAttemptState.FAILED &&
+      !tx.requiresReview &&
+      [3, 4].includes(tx.providerStatus!)
+    ) {
+      status = tx.providerStatus!;
+    }
+
+    return {
+      status,
+      requiresReview: tx.requiresReview,
+      processed: status === 2,
+    };
   }
 
   async getTransactionByToken(token: string) {

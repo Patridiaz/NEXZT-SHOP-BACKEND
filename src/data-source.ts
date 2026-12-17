@@ -1,19 +1,24 @@
-// En src/data-source.ts
-
-import 'dotenv/config'; // Importante para cargar las variables de entorno
+import 'dotenv/config';
 import { DataSource, DataSourceOptions } from 'typeorm';
 
 export const dataSourceOptions: DataSourceOptions = {
-  type: 'mysql',
-  host: process.env.DB_HOST || 'localhost',
-  port: parseInt(process.env.DB_PORT || '3306'),
+  type: 'postgres',
+  host: process.env.DB_HOST || 'postgres',
+  port: parseInt(process.env.DB_PORT || '5432', 10),
   username: process.env.DB_USERNAME,
   password: process.env.DB_PASSWORD,
   database: process.env.DB_DATABASE,
-  entities: ['dist/**/*.entity.js'],   // Apunta a las entidades compiladas
-  migrations: ['dist/db/migrations/*.js'], // Apunta a las migraciones compiladas
-  synchronize: false, // Las migraciones no deben usar synchronize
+
+  ssl: process.env.DB_SSL === 'true',
+
+  entities: ['dist/**/*.entity.js'],
+  migrations: ['dist/db/migrations/*.js'],
+
+  synchronize: false,
+  dropSchema: false,
+  migrationsRun: false,
 };
 
 const dataSource = new DataSource(dataSourceOptions);
+
 export default dataSource;

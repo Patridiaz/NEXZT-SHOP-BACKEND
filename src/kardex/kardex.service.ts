@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource } from 'typeorm';
+import { Repository, DataSource, EntityManager } from 'typeorm';
 import { Kardex } from './kardex.entity';
 import { Product } from 'src/products/product.entity';
 import { User } from 'src/users/user.entity';
@@ -22,77 +22,128 @@ export class KardexService {
    */
   async registerMovement(
     dto: CreateKardexMovementDto,
-    { preserveProductCost = false } = {},
+    {
+      preserveProductCost = false,
+      manager,
+    }: {
+      preserveProductCost?: boolean;
+      manager?: EntityManager;
+    } = {},
   ): Promise<Kardex> {
-    const queryRunner = this.dataSource.createQueryRunner();
-    await queryRunner.connect();
-    await queryRunner.startTransaction();
-
-    try {
-      const product = await queryRunner.manager.findOne(Product, {
-        where: { id: dto.productId },
-      });
-
-      if (!product) {
-        throw new NotFoundException(`Producto con ID ${dto.productId} no fue encontrado.`);
-      }
-
-      const previousStock = product.stock;
-      const unitCost = dto.unitCost !== undefined ? Number(dto.unitCost) : Number(product.costPrice || 0);
-
-      // Determinar si incrementa o decrementa stock
-      const isPositiveMovement = [
-        KardexMovementType.ENTRADA_COMPRA,
-        KardexMovementType.ENTRADA_CARGA_MASIVA,
-        KardexMovementType.AJUSTE_POSITIVO,
-        KardexMovementType.DEVOLUCION_CLIENTE,
-      ].includes(dto.movementType);
-
-      const quantityDelta = isPositiveMovement ? Math.abs(dto.quantity) : -Math.abs(dto.quantity);
-      const newStock = previousStock + quantityDelta;
-
-      if (newStock < 0) {
-        throw new BadRequestException(
-          `Stock insuficiente para el producto '${product.name}'. Stock actual: ${previousStock}, intentando restar: ${Math.abs(dto.quantity)}`,
-        );
-      }
-
-      // Si se proporciona un costo unitario válido, actualizar el costo del producto directamente
-      if (!preserveProductCost && dto.unitCost !== undefined && dto.unitCost > 0) {
-        product.costPrice = dto.unitCost;
-      }
-
-      product.stock = newStock;
-      await queryRunner.manager.save(product);
-
-      let user: User | null = null;
-      if (dto.userId) {
-        user = await queryRunner.manager.findOne(User, { where: { id: dto.userId } });
-      }
-
-      const kardexEntry = queryRunner.manager.create(Kardex, {
-        product,
-        movementType: dto.movementType,
-        quantity: dto.quantity,
-        previousStock,
-        newStock,
-        unitCost,
-        totalValue: Number((Math.abs(dto.quantity) * unitCost).toFixed(2)),
-        reference: dto.reference || undefined,
-        notes: dto.notes || undefined,
-        user: user || undefined,
-      });
-
-      const savedKardex = await queryRunner.manager.save(kardexEntry);
-      await queryRunner.commitTransaction();
-
-      return savedKardex;
-    } catch (err) {
-      await queryRunner.rollbackTransaction();
-      throw err;
-    } finally {
-      await queryRunner.release();
+    if (!manager) {
+      return this.dataSource.transaction(
+        transactionalManager =>
+          this.registerMovement(dto, {
+            preserveProductCost,
+            manager: transactionalManager,
+          }),
+      );
     }
+
+    if (!manager.queryRunner?.isTransactionActive) {
+      throw new Error('Se requiere una transaccion activa');
+    }
+
+    if (
+      !Number.isSafeInteger(dto.quantity) ||
+      dto.quantity === 0
+    ) {
+      throw new BadRequestException(
+        'Cantidad de movimiento invalida',
+      );
+    }
+
+    if (
+      !Object.values(KardexMovementType).includes(dto.movementType)
+    ) {
+      throw new BadRequestException(
+        'Tipo de movimiento invalido',
+      );
+    }
+
+    const product = await manager.findOne(Product, {
+      where: { id: dto.productId },
+      loadEagerRelations: false,
+      lock: { mode: 'pessimistic_write' },
+    });
+
+    if (!product) {
+      throw new NotFoundException(
+        'Producto no encontrado',
+      );
+    }
+
+    const previousStock = product.stock;
+
+    const unitCost =
+      dto.unitCost !== undefined
+        ? Number(dto.unitCost)
+        : Number(product.costPrice || 0);
+
+    if (!Number.isFinite(unitCost) || unitCost < 0) {
+      throw new BadRequestException(
+        'Costo unitario invalido',
+      );
+    }
+
+    const isPositiveMovement = [
+      KardexMovementType.ENTRADA_COMPRA,
+      KardexMovementType.ENTRADA_CARGA_MASIVA,
+      KardexMovementType.AJUSTE_POSITIVO,
+      KardexMovementType.DEVOLUCION_CLIENTE,
+    ].includes(dto.movementType);
+
+    const quantityDelta = isPositiveMovement
+      ? Math.abs(dto.quantity)
+      : -Math.abs(dto.quantity);
+
+    const newStock = previousStock + quantityDelta;
+
+    if (
+      !Number.isSafeInteger(newStock) ||
+      newStock < 0 ||
+      newStock > 2147483647
+    ) {
+      throw new BadRequestException(
+        'El movimiento genera un stock invalido o insuficiente',
+      );
+    }
+
+    if (
+      !preserveProductCost &&
+      dto.unitCost !== undefined &&
+      dto.unitCost > 0
+    ) {
+      product.costPrice = dto.unitCost;
+    }
+
+    product.stock = newStock;
+    await manager.save(product);
+
+    let user: User | null = null;
+
+    if (dto.userId) {
+      user = await manager.findOne(User, {
+        where: { id: dto.userId },
+      });
+    }
+
+    const kardexEntry = manager.create(Kardex, {
+      product,
+      movementType: dto.movementType,
+      quantity: dto.quantity,
+      previousStock,
+      newStock,
+      unitCost,
+      totalValue: Number(
+        (Math.abs(dto.quantity) * unitCost).toFixed(2),
+      ),
+      reference: dto.reference || undefined,
+      notes: dto.notes || undefined,
+      user: user || undefined,
+    });
+
+    return manager.save(kardexEntry);
   }
 
   /**
@@ -105,8 +156,17 @@ export class KardexService {
     page?: number;
     limit?: number;
   }) {
-    const page = query.page && query.page > 0 ? query.page : 1;
-    const limit = query.limit && query.limit > 0 ? query.limit : 15;
+    const page =
+      Number.isSafeInteger(query.page) &&
+      query.page! > 0
+        ? Math.min(query.page!, 100000)
+        : 1;
+
+    const limit =
+      Number.isSafeInteger(query.limit) &&
+      query.limit! > 0
+        ? Math.min(query.limit!, 200)
+        : 15;
     const skip = (page - 1) * limit;
 
     const qb = this.kardexRepository.createQueryBuilder('kardex')

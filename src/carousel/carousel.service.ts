@@ -1,3 +1,8 @@
+import { BadRequestException } from '@nestjs/common';
+import {
+  isSafeImageUrl,
+  isSafeNavigationUrl,
+} from '../common/files/safe-url';
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -34,7 +39,32 @@ export class CarouselService {
         return item;
     }
 
+    private validateUrls(
+        dto: CreateCarouselDto | UpdateCarouselDto,
+    ): void {
+        if (
+            dto.imageUrl !== undefined &&
+            !isSafeImageUrl(dto.imageUrl)
+        ) {
+            throw new BadRequestException(
+                'URL de imagen no permitida',
+            );
+        }
+
+        if (
+            dto.link !== undefined &&
+            dto.link !== null &&
+            dto.link !== '' &&
+            !isSafeNavigationUrl(dto.link)
+        ) {
+            throw new BadRequestException(
+                'Enlace no permitido',
+            );
+        }
+    }
+
     async create(dto: CreateCarouselDto, file?: Express.Multer.File): Promise<CarouselItem> {
+        this.validateUrls(dto);
         const newItem = this.carouselRepo.create(dto);
         if (file) {
             newItem.imageUrl = `/uploads/${file.filename}`;
@@ -44,6 +74,7 @@ export class CarouselService {
 
     async update(id: number, dto: UpdateCarouselDto, file?: Express.Multer.File): Promise<CarouselItem> {
         const item = await this.findOne(id);
+        this.validateUrls(dto);
         Object.assign(item, dto);
         if (file) {
             item.imageUrl = `/uploads/${file.filename}`;

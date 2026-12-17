@@ -1,3 +1,6 @@
+import { isSafeImageUrl } from '../common/files/safe-url';
+import { ConflictException } from '@nestjs/common';
+import { loadSafeWorkbook } from '../common/files/safe-workbook';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EntityManager, FindManyOptions, In, Repository } from 'typeorm';
@@ -38,85 +41,98 @@ export class ProductService {
   }
 
   async create(dto: CreateProductDto, file: Express.Multer.File): Promise<Product> {
-    const codeExists = await this.productRepo.findOneBy({ code: dto.code });
-    if (codeExists) {
-      throw new BadRequestException(`El código de producto ${dto.code} ya existe.`);
-    }
-
-    if (dto.barcode) {
-      const barcodeExists = await this.productRepo.findOneBy({ barcode: dto.barcode });
-      if (barcodeExists) {
-        throw new BadRequestException(`El código de barras ${dto.barcode} ya está asignado a otro producto.`);
+    return this.entityManager.transaction(async manager => {
+      const codeExists = await manager.getRepository(Product).findOneBy({ code: dto.code });
+      if (codeExists) {
+        throw new BadRequestException(`El código de producto ${dto.code} ya existe.`);
       }
-    }
 
-    const initialStock = dto.stock !== undefined ? dto.stock : 0;
+      if (dto.barcode) {
+        const barcodeExists = await manager.getRepository(Product).findOneBy({ barcode: dto.barcode });
+        if (barcodeExists) {
+          throw new BadRequestException(`El código de barras ${dto.barcode} ya está asignado a otro producto.`);
+        }
+      }
 
-    // 1. Crea la instancia del producto con stock inicial 0 (el movimiento de Kardex establecerá el stock real)
-    const product = this.productRepo.create({
-      ...dto,
-      stock: 0,
-      barcode: dto.barcode || this.generateBarcode(),
-      costPrice: dto.costPrice !== undefined ? dto.costPrice : 0,
-      minStock: dto.minStock !== undefined ? dto.minStock : 5,
-      maxStock: dto.maxStock !== undefined ? dto.maxStock : 100,
-    });
+      const initialStock = dto.stock !== undefined ? dto.stock : 0;
 
-    // 2. Asigna la URL de la imagen
-    if (file) {
-      product.imageUrl = `/uploads/${file.filename}`;
-    } else if (!product.imageUrl) {
-      product.imageUrl = '/uploads/defecto-img.png';
-    }
+      if (
+        !Number.isSafeInteger(initialStock) ||
+        initialStock < 0 ||
+        initialStock > 2147483647
+      ) {
+        throw new BadRequestException('Stock inicial invalido');
+      }
 
-    // ✅ 3. Busca y asigna TODAS las relaciones
-    const brand = await this.brandRepo.findOneBy({ id: dto.brandId });
-    if (!brand) throw new NotFoundException(`Marca con ID ${dto.brandId} no encontrada`);
-    product.brand = brand;
-
-    if (dto.gameId) {
-      const game = await this.gameRepo.findOneBy({ id: dto.gameId });
-      if (!game) throw new NotFoundException(`Juego con ID ${dto.gameId} no encontrado`);
-      product.game = game;
-    }
-
-    if (dto.editionId) {
-      const edition = await this.editionRepo.findOneBy({ id: dto.editionId });
-      if (!edition) throw new NotFoundException(`Edición con ID ${dto.editionId} no encontrada`);
-      product.edition = edition;
-    }
-
-    if (dto.rarityId) {
-      const rarity = await this.rarityRepo.findOneBy({ id: dto.rarityId });
-      if (!rarity) throw new NotFoundException(`Rareza con ID ${dto.rarityId} no encontrada`);
-      product.rarity = rarity;
-    }
-
-    if (dto.subdivisionId) {
-      const subdivision = await this.subdivisionRepo.findOneBy({ id: dto.subdivisionId });
-      if (!subdivision) throw new NotFoundException(`Subdivisión con ID ${dto.subdivisionId} no encontrada`);
-      product.subdivision = subdivision;
-    }
-
-    // 4. Guarda el nuevo producto con stock 0
-    const savedProduct = await this.productRepo.save(product);
-
-    // 5. Registrar el stock inicial en el Kardex si es > 0 (kardexService sumará initialStock al 0 previo)
-    if (initialStock > 0) {
-      await this.kardexService.registerMovement({
-        productId: savedProduct.id,
-        movementType: KardexMovementType.ENTRADA_COMPRA,
-        quantity: initialStock,
-        unitCost: savedProduct.costPrice,
-        reference: 'Stock Inicial',
-        notes: 'Creación inicial del producto',
+      // 1. Crea la instancia del producto con stock inicial 0 (el movimiento de Kardex establecerá el stock real)
+      const product = manager.getRepository(Product).create({
+        ...dto,
+        stock: 0,
+        barcode: dto.barcode || this.generateBarcode(),
+        costPrice: dto.costPrice !== undefined ? dto.costPrice : 0,
+        minStock: dto.minStock !== undefined ? dto.minStock : 5,
+        maxStock: dto.maxStock !== undefined ? dto.maxStock : 100,
       });
-    }
 
-    return (await this.productRepo.findOne({
-      where: { id: savedProduct.id },
-      relations: ['brand', 'edition', 'game', 'rarity', 'subdivision'],
-    }))!;
+      // 2. Asigna la URL de la imagen
+      if (file) {
+        product.imageUrl = `/uploads/${file.filename}`;
+      } else if (!product.imageUrl) {
+        product.imageUrl = '/uploads/defecto-img.png';
+      }
+
+      // ✅ 3. Busca y asigna TODAS las relaciones
+      const brand = await manager.getRepository(Brand).findOneBy({ id: dto.brandId });
+      if (!brand) throw new NotFoundException(`Marca con ID ${dto.brandId} no encontrada`);
+      product.brand = brand;
+
+      if (dto.gameId) {
+        const game = await manager.getRepository(Game).findOneBy({ id: dto.gameId });
+        if (!game) throw new NotFoundException(`Juego con ID ${dto.gameId} no encontrado`);
+        product.game = game;
+      }
+
+      if (dto.editionId) {
+        const edition = await manager.getRepository(Edition).findOneBy({ id: dto.editionId });
+        if (!edition) throw new NotFoundException(`Edición con ID ${dto.editionId} no encontrada`);
+        product.edition = edition;
+      }
+
+      if (dto.rarityId) {
+        const rarity = await manager.getRepository(Rarity).findOneBy({ id: dto.rarityId });
+        if (!rarity) throw new NotFoundException(`Rareza con ID ${dto.rarityId} no encontrada`);
+        product.rarity = rarity;
+      }
+
+      if (dto.subdivisionId) {
+        const subdivision = await manager.getRepository(Subdivision).findOneBy({ id: dto.subdivisionId });
+        if (!subdivision) throw new NotFoundException(`Subdivisión con ID ${dto.subdivisionId} no encontrada`);
+        product.subdivision = subdivision;
+      }
+
+      // 4. Guarda el nuevo producto con stock 0
+      const savedProduct = await manager.getRepository(Product).save(product);
+
+      // 5. Registrar el stock inicial en el Kardex si es > 0 (kardexService sumará initialStock al 0 previo)
+      if (initialStock > 0) {
+        await this.kardexService.registerMovement({
+          productId: savedProduct.id,
+          movementType: KardexMovementType.ENTRADA_COMPRA,
+          quantity: initialStock,
+          unitCost: savedProduct.costPrice,
+          reference: 'Stock Inicial',
+          notes: 'Creación inicial del producto',
+        }, {
+          manager,
+          preserveProductCost: true,
+        });
+      }
+
+      return (await manager.getRepository(Product).findOne({
+        where: { id: savedProduct.id },
+        relations: ['brand', 'edition', 'game', 'rarity', 'subdivision'],
+      }))!;
+    });
   }
   // ✅ MÉTODO findAll OPTIMIZADO
   async findAll(filters: {
@@ -246,7 +262,8 @@ export class ProductService {
       .leftJoinAndSelect('product.brand', 'brand')
       .leftJoinAndSelect('product.game', 'game')
       .leftJoinAndSelect('product.edition', 'edition')
-      .leftJoinAndSelect('product.rarity', 'rarity');
+      .leftJoinAndSelect('product.rarity', 'rarity')
+      .where('product.isVisible = true');
 
     if (filters.game) {
       query.andWhere('game.name = :gameName', { gameName: filters.game });
@@ -263,18 +280,25 @@ export class ProductService {
   }
 
 
-  async findOne(id: number): Promise<Product> {
+  async findOne(id: number, includeHidden = true): Promise<Product> {
     const product = await this.productRepo.findOne({
-      where: { id },
+      where: includeHidden
+        ? { id }
+        : { id, isVisible: true },
       relations: ['brand', 'edition', 'game', 'rarity', 'subdivision'],
     });
     if (!product) throw new NotFoundException('Product not found');
     return product;
   }
 
-  async findByBarcode(barcode: string): Promise<Product> {
+  async findByBarcode(barcode: string, includeHidden = true): Promise<Product> {
     const product = await this.productRepo.findOne({
-      where: [{ barcode }, { code: barcode }],
+      where: includeHidden
+        ? [{ barcode }, { code: barcode }]
+        : [
+            { barcode, isVisible: true },
+            { code: barcode, isVisible: true },
+          ],
       relations: ['brand', 'edition', 'game', 'rarity', 'subdivision'],
     });
     if (!product) throw new NotFoundException(`Producto con código ${barcode} no fue encontrado`);
@@ -282,108 +306,154 @@ export class ProductService {
   }
 
   async update(id: number, dto: UpdateProductDto, file?: Express.Multer.File, userId?: number): Promise<Product> {
-    const existingProduct = await this.productRepo.findOne({ where: { id } });
-    if (!existingProduct) {
-      throw new NotFoundException(`Producto con ID ${id} no encontrado`);
-    }
+    const result = await this.entityManager.transaction(async manager => {
+      const existingProduct = await manager.getRepository(Product).findOne({
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+        loadEagerRelations: false,
+      });
+      if (!existingProduct) {
+        throw new NotFoundException(`Producto con ID ${id} no encontrado`);
+      }
 
-    const previousStock = Number(existingProduct.stock);
-    const targetStock = dto.stock !== undefined && dto.stock !== null && dto.stock !== ('' as any)
-      ? Number(dto.stock)
-      : undefined;
+      const previousStock = Number(existingProduct.stock);
+      const targetStock = dto.stock !== undefined && dto.stock !== null && dto.stock !== ('' as any)
+        ? Number(dto.stock)
+        : undefined;
 
-    // 1. Usamos 'preload' para cargar el producto manteniendo el stock previo intacto antes del Kardex
-    const product = await this.productRepo.preload({
-      id,
-      ...dto,
-      stock: previousStock,
-      barcode: dto.barcode || existingProduct.barcode || this.generateBarcode(),
+      if (
+        targetStock !== undefined &&
+        (
+          !Number.isSafeInteger(targetStock) ||
+          targetStock < 0 ||
+          targetStock > 2147483647
+        )
+      ) {
+        throw new BadRequestException('Stock objetivo invalido');
+      }
+
+      if (dto.stock !== undefined) {
+        if (targetStock === undefined) {
+          throw new BadRequestException(
+            'Stock objetivo invalido',
+          );
+        }
+
+        if (
+          !Number.isSafeInteger(dto.expectedStock) ||
+          dto.expectedStock! < 0 ||
+          dto.expectedStock! > 2147483647
+        ) {
+          throw new BadRequestException(
+            'expectedStock es obligatorio al modificar stock',
+          );
+        }
+
+        if (dto.expectedStock !== previousStock) {
+          throw new ConflictException({
+            message: 'Stock desactualizado',
+            code: 'STOCK_CONFLICT',
+            expectedStock: dto.expectedStock,
+            currentStock: previousStock,
+          });
+        }
+      }
+
+      // 1. Usamos 'preload' para cargar el producto manteniendo el stock previo intacto antes del Kardex
+      const { expectedStock, ...productDto } = dto;
+
+      const product = await manager.getRepository(Product).preload({
+        id,
+        ...productDto,
+        stock: previousStock,
+        barcode: dto.barcode || existingProduct.barcode || this.generateBarcode(),
+      });
+      if (!product) {
+        throw new NotFoundException(`Producto con ID ${id} no encontrado`);
+      }
+
+      // 2. Si se subió un nuevo archivo, actualizamos la URL de la imagen
+      if (file) {
+        product.imageUrl = `/uploads/${file.filename}`;
+      }
+
+      // ✅ 3. Manejamos las relaciones si vienen en el DTO
+      if (dto.brandId) {
+        const brand = await manager.getRepository(Brand).findOneBy({ id: dto.brandId });
+        if (!brand) throw new NotFoundException(`Marca con ID ${dto.brandId} no encontrada`);
+        product.brand = brand;
+      }
+
+      if (dto.gameId) {
+        const game = await manager.getRepository(Game).findOneBy({ id: dto.gameId });
+        if (!game) throw new NotFoundException(`Juego con ID ${dto.gameId} no encontrado`);
+        product.game = game;
+      } else if (dto.gameId === null) {
+        product.game = null;
+      }
+
+      if (dto.editionId) {
+        const edition = await manager.getRepository(Edition).findOneBy({ id: dto.editionId });
+        if (!edition) throw new NotFoundException(`Edición con ID ${dto.editionId} no encontrada`);
+        product.edition = edition;
+      } else if (dto.editionId === null) {
+        product.edition = null;
+      }
+
+      if (dto.rarityId !== undefined) {
+        if (dto.rarityId === null) {
+          product.rarity = null;
+        } else {
+          const rarity = await manager.getRepository(Rarity).findOneBy({ id: dto.rarityId });
+          if (!rarity) throw new NotFoundException(`Rareza con ID ${dto.rarityId} no encontrada`);
+          product.rarity = rarity;
+        }
+      }
+
+      if (dto.subdivisionId !== undefined) {
+        if (dto.subdivisionId === null) {
+          product.subdivision = null;
+        } else {
+          const subdivision = await manager.getRepository(Subdivision).findOneBy({ id: dto.subdivisionId });
+          if (!subdivision) throw new NotFoundException(`Subdivisión con ID ${dto.subdivisionId} no encontrada`);
+          product.subdivision = subdivision;
+        }
+      }
+
+      // 4. Guardamos el producto con el stock previo (sin alterar aún)
+      const savedProduct = await manager.getRepository(Product).save(product);
+
+      // 5. Auditar cambio manual de stock en Kardex si hubo diferencia
+      if (targetStock !== undefined && !isNaN(targetStock) && targetStock !== previousStock) {
+        const diff = targetStock - previousStock;
+        const movementType = diff > 0 ? KardexMovementType.AJUSTE_POSITIVO : KardexMovementType.AJUSTE_NEGATIVO;
+        await this.kardexService.registerMovement({
+          productId: savedProduct.id,
+          movementType,
+          quantity: Math.abs(diff),
+          unitCost: savedProduct.costPrice,
+          reference: 'Ajuste Manual Ficha Producto',
+          notes: `Modificación manual de stock de ${previousStock} a ${targetStock}`,
+          userId,
+        }, {
+          manager,
+          preserveProductCost: true,
+        });
+      }
+
+      return (await manager.getRepository(Product).findOne({
+        where: { id: savedProduct.id },
+        relations: ['brand', 'edition', 'game', 'rarity', 'subdivision'],
+      }))!;
     });
-    if (!product) {
-      throw new NotFoundException(`Producto con ID ${id} no encontrado`);
-    }
 
-    // 2. Si se subió un nuevo archivo, actualizamos la URL de la imagen
-    if (file) {
-      product.imageUrl = `/uploads/${file.filename}`;
-    }
-
-    // ✅ 3. Manejamos las relaciones si vienen en el DTO
-    if (dto.brandId) {
-      const brand = await this.brandRepo.findOneBy({ id: dto.brandId });
-      if (!brand) throw new NotFoundException(`Marca con ID ${dto.brandId} no encontrada`);
-      product.brand = brand;
-    }
-
-    if (dto.gameId) {
-      const game = await this.gameRepo.findOneBy({ id: dto.gameId });
-      if (!game) throw new NotFoundException(`Juego con ID ${dto.gameId} no encontrado`);
-      product.game = game;
-    } else if (dto.gameId === null) {
-      product.game = null;
-    }
-
-    if (dto.editionId) {
-      const edition = await this.editionRepo.findOneBy({ id: dto.editionId });
-      if (!edition) throw new NotFoundException(`Edición con ID ${dto.editionId} no encontrada`);
-      product.edition = edition;
-    } else if (dto.editionId === null) {
-      product.edition = null;
-    }
-
-    if (dto.rarityId !== undefined) {
-      if (dto.rarityId === null) {
-        product.rarity = null;
-      } else {
-        const rarity = await this.rarityRepo.findOneBy({ id: dto.rarityId });
-        if (!rarity) throw new NotFoundException(`Rareza con ID ${dto.rarityId} no encontrada`);
-        product.rarity = rarity;
-      }
-    }
-
-    if (dto.subdivisionId !== undefined) {
-      if (dto.subdivisionId === null) {
-        product.subdivision = null;
-      } else {
-        const subdivision = await this.subdivisionRepo.findOneBy({ id: dto.subdivisionId });
-        if (!subdivision) throw new NotFoundException(`Subdivisión con ID ${dto.subdivisionId} no encontrada`);
-        product.subdivision = subdivision;
-      }
-    }
-
-    // 4. Guardamos el producto con el stock previo (sin alterar aún)
-    const savedProduct = await this.productRepo.save(product);
-
-    // 5. Auditar cambio manual de stock en Kardex si hubo diferencia
-    if (targetStock !== undefined && !isNaN(targetStock) && targetStock !== previousStock) {
-      const diff = targetStock - previousStock;
-      const movementType = diff > 0 ? KardexMovementType.AJUSTE_POSITIVO : KardexMovementType.AJUSTE_NEGATIVO;
-      await this.kardexService.registerMovement({
-        productId: savedProduct.id,
-        movementType,
-        quantity: Math.abs(diff),
-        unitCost: savedProduct.costPrice,
-        reference: 'Ajuste Manual Ficha Producto',
-        notes: `Modificación manual de stock de ${previousStock} a ${targetStock}`,
-        userId,
+    this.stockAlertsService
+      .checkAndAlert([result.id])
+      .catch(() => {
+        console.error('Error evaluando alertas de stock');
       });
-    }
 
-    // Evaluar alertas de stock si cambiaron stock, minStock o purchaseLimit
-    if (
-      (targetStock !== undefined && !isNaN(targetStock) && targetStock !== previousStock) ||
-      dto.minStock !== undefined ||
-      dto.purchaseLimit !== undefined
-    ) {
-      this.stockAlertsService.checkAndAlert([savedProduct.id]).catch((err) => {
-        console.error('Error al evaluar alertas de stock post-actualización:', err);
-      });
-    }
-
-    return (await this.productRepo.findOne({
-      where: { id: savedProduct.id },
-      relations: ['brand', 'edition', 'game', 'rarity', 'subdivision'],
-    }))!;
+    return result;
   }
 
 
@@ -420,6 +490,7 @@ export class ProductService {
     // 2. Ahora buscamos los productos completos por esos IDs, con sus relaciones
     return this.productRepo.find({
       where: {
+        isVisible: true,
         id: In(randomIds), // Usa el operador "In" para buscar por una lista de IDs
       },
       relations: ['brand', 'edition', 'game', 'rarity'], // Carga las relaciones que necesites
@@ -427,34 +498,110 @@ export class ProductService {
   }
 
   async remove(id: number): Promise<void> {
-    const product = await this.findOne(id);
-    await this.productRepo.remove(product);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      throw new BadRequestException(
+        'Identificador de producto invalido',
+      );
+    }
+
+    try {
+      const result = await this.productRepo.delete(id);
+
+      if (!result.affected) {
+        throw new NotFoundException(
+          'Producto no encontrado',
+        );
+      }
+    } catch (error) {
+      if (
+        (error as { code?: string }).code === '23503'
+      ) {
+        throw new ConflictException(
+          'No se puede eliminar un producto con historial o referencias',
+        );
+      }
+
+      throw error;
+    }
   }
 
   /**
  * ✅ 3. NUEVO MÉTODO para descontar el stock
  * Utiliza una transacción para asegurar la consistencia de los datos.
  */
-  async deductStock(items: OrderItem[]): Promise<void> {
-    const affectedProductIds: number[] = [];
-    for (const item of items) {
-      if (item.product) {
-        affectedProductIds.push(item.product.id);
-        await this.kardexService.registerMovement({
-          productId: item.product.id,
-          movementType: KardexMovementType.SALIDA_VENTA,
-          quantity: item.quantity,
-          reference: 'Venta Tienda Online',
-          notes: `Descuento automático por compra de ${item.quantity} un.`,
+  async deductStock(
+    items: OrderItem[],
+    manager?: EntityManager,
+    reference = 'Venta Tienda Online',
+  ): Promise<void> {
+    if (!manager) {
+      await this.entityManager.transaction(
+        transactionalManager =>
+          this.deductStock(
+            items,
+            transactionalManager,
+            reference,
+          ),
+      );
+
+      const productIds = items.map(item => item.product.id);
+
+      await this.stockAlertsService
+        .checkAndAlert(productIds)
+        .catch(() => {
+          console.error('Error evaluando alertas de stock');
         });
-      }
+
+      return;
     }
 
-    if (affectedProductIds.length > 0) {
-      // Verificar y enviar alertas de stock mínimo y límite de compra web si corresponde
-      this.stockAlertsService.checkAndAlert(affectedProductIds).catch((err) => {
-        console.error('Error evaluando alertas de stock post-venta online:', err);
-      });
+    if (!manager.queryRunner?.isTransactionActive) {
+      throw new Error('Se requiere una transaccion activa');
+    }
+
+    const quantities = new Map<number, number>();
+
+    for (const item of items) {
+      if (
+        !item.product ||
+        !Number.isSafeInteger(item.quantity) ||
+        item.quantity <= 0
+      ) {
+        throw new Error('Item de inventario invalido');
+      }
+
+      const productId = item.product.id;
+      const quantity =
+        (quantities.get(productId) || 0) + item.quantity;
+
+      if (!Number.isSafeInteger(quantity)) {
+        throw new Error('Cantidad acumulada invalida');
+      }
+
+      quantities.set(productId, quantity);
+    }
+
+    if (quantities.size === 0) {
+      throw new Error('No existen productos para descontar');
+    }
+
+    const entries = [...quantities.entries()]
+      .sort(([a], [b]) => a - b);
+
+    for (const [productId, quantity] of entries) {
+      await this.kardexService.registerMovement(
+        {
+          productId,
+          movementType: KardexMovementType.SALIDA_VENTA,
+          quantity,
+          reference,
+          notes: 'Descuento automatico por venta online',
+        },
+        {
+          preserveProductCost: true,
+          manager,
+        },
+      );
     }
   }
 
@@ -522,8 +669,7 @@ export class ProductService {
   }
 
   async bulkPreview(fileBuffer: any) {
-    const workbook = new Workbook();
-    await workbook.xlsx.load(fileBuffer);
+    const workbook = await loadSafeWorkbook(fileBuffer);
 
     let worksheet = workbook.getWorksheet('Plantilla Productos');
     if (!worksheet) {
@@ -673,6 +819,18 @@ export class ProductService {
         imageUrl: getCol(values, ['imageurl', 'image', 'imagen'], 16),
       };
 
+      if (
+        rowData.imageUrl &&
+        !isSafeImageUrl(rowData.imageUrl)
+      ) {
+        errors.push({
+          row: rowNumber,
+          message: 'URL de imagen no permitida',
+        });
+
+        continue;
+      }
+
       if (!rowData.code || !rowData.name || isNaN(rowData.price) || isNaN(rowData.stock) || !rowData.brandName) {
         errors.push({ row: rowNumber, message: 'Las columnas code, name, price, stock y brandName son obligatorias.' });
         continue;
@@ -756,8 +914,7 @@ export class ProductService {
   }
 
   async bulkCreate(fileBuffer: any) {
-    const workbook = new Workbook();
-    await workbook.xlsx.load(fileBuffer);
+    const workbook = await loadSafeWorkbook(fileBuffer);
 
     let worksheet = workbook.getWorksheet('Plantilla Productos');
     if (!worksheet) {
@@ -839,14 +996,20 @@ export class ProductService {
       return '';
     }).filter(Boolean));
 
+    return this.entityManager.transaction(async manager => {
+
+    await manager.query(
+      'SELECT pg_advisory_xact_lock(731204, 1)'
+    );
+
     const [brands, games, editions, rarities, subdivisions, existingProductsByCode, existingProductsByBarcode] = await Promise.all([
-      brandNames.size > 0 ? this.brandRepo.findBy({ name: In([...brandNames]) }) : Promise.resolve([]),
-      gameNames.size > 0 ? this.gameRepo.find({ where: { name: In([...gameNames]) }, relations: ['subdivisions'] }) : Promise.resolve([]),
-      editionNames.size > 0 ? this.editionRepo.findBy({ name: In([...editionNames]) }) : Promise.resolve([]),
-      rarityNames.size > 0 ? this.rarityRepo.findBy({ name: In([...rarityNames]) }) : Promise.resolve([]),
-      subdivisionNames.size > 0 ? this.subdivisionRepo.findBy({ name: In([...subdivisionNames]) }) : Promise.resolve([]),
-      codesInExcel.size > 0 ? this.productRepo.findBy({ code: In([...codesInExcel]) }) : Promise.resolve([]),
-      barcodesInExcel.size > 0 ? this.productRepo.findBy({ barcode: In([...barcodesInExcel]) }) : Promise.resolve([]),
+      brandNames.size > 0 ? manager.getRepository(Brand).findBy({ name: In([...brandNames]) }) : Promise.resolve([]),
+      gameNames.size > 0 ? manager.getRepository(Game).find({ where: { name: In([...gameNames]) }, relations: ['subdivisions'] }) : Promise.resolve([]),
+      editionNames.size > 0 ? manager.getRepository(Edition).findBy({ name: In([...editionNames]) }) : Promise.resolve([]),
+      rarityNames.size > 0 ? manager.getRepository(Rarity).findBy({ name: In([...rarityNames]) }) : Promise.resolve([]),
+      subdivisionNames.size > 0 ? manager.getRepository(Subdivision).findBy({ name: In([...subdivisionNames]) }) : Promise.resolve([]),
+      codesInExcel.size > 0 ? manager.getRepository(Product).findBy({ code: In([...codesInExcel]) }) : Promise.resolve([]),
+      barcodesInExcel.size > 0 ? manager.getRepository(Product).findBy({ barcode: In([...barcodesInExcel]) }) : Promise.resolve([]),
     ]);
 
     // Maps case-insensitive para búsquedas
@@ -856,11 +1019,54 @@ export class ProductService {
     const rarityMap = new Map(rarities.map(r => [r.name.trim().toLowerCase(), r]));
     const subdivisionMap = new Map(subdivisions.map(s => [s.name.trim().toLowerCase(), s]));
 
-    const existingProductsMap = new Map<string, Product>();
-    existingProductsByCode.forEach(p => existingProductsMap.set(p.code, p));
-    existingProductsByBarcode.forEach(p => {
-      if (p.barcode) existingProductsMap.set(p.barcode, p);
-    });
+    const existingIds = Array.from(new Set([
+      ...existingProductsByCode.map(p => p.id),
+      ...existingProductsByBarcode.map(p => p.id),
+    ])).sort((a, b) => a - b);
+
+    const productsByCode = new Map<string, Product>();
+    const productsByBarcode = new Map<string, Product>();
+
+    for (const id of existingIds) {
+      const locked = await manager.findOne(Product, {
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+        loadEagerRelations: false,
+      });
+
+      if (!locked) {
+        throw new BadRequestException(
+          'El inventario cambio durante la importacion',
+        );
+      }
+
+      const product = await manager.findOne(Product, {
+        where: { id },
+        relations: [
+          'brand',
+          'game',
+          'edition',
+          'rarity',
+          'subdivision',
+        ],
+      });
+
+      if (!product) {
+        throw new BadRequestException(
+          'Producto no disponible',
+        );
+      }
+
+      productsByCode.set(product.code, product);
+
+      if (product.barcode) {
+        productsByBarcode.set(product.barcode, product);
+      }
+    }
+
+    const processedCodes = new Set<string>();
+    const processedBarcodes = new Set<string>();
+    const processedProductIds = new Set<number>();
 
     const kardexMovementsToRegister: {
       productId?: number;
@@ -920,15 +1126,89 @@ export class ProductService {
       };
 
       // --- Validar Fila ---
+      if (
+        rowData.imageUrl &&
+        !isSafeImageUrl(rowData.imageUrl)
+      ) {
+        errors.push({
+          row: rowNumber,
+          message: 'URL de imagen no permitida',
+        });
+
+        continue;
+      }
+
       if (!rowData.code || !rowData.name || isNaN(rowData.price) || isNaN(rowData.stock) || !rowData.brandName) {
         errors.push({ row: rowNumber, message: 'Las columnas code, name, price, stock y brandName son obligatorias.' });
+        continue;
+      }
+
+
+      const validMoney = (value: number) =>
+        Number.isFinite(value) &&
+        value >= 0 &&
+        value <= 99999999.99 &&
+        Math.abs(
+          value * 100 - Math.round(value * 100)
+        ) < 0.00001;
+
+      if (
+        rowData.code.length > 50 ||
+        rowData.barcode.length > 100 ||
+        rowData.name.length > 255 ||
+        rowData.brandName.length > 255 ||
+        !/^\d+(\.\d{1,2})?$/.test(rawPrice) ||
+        !validMoney(rowData.price) ||
+        rowData.price <= 0 ||
+        !/^\d+$/.test(rawStock) ||
+        !Number.isSafeInteger(rowData.stock) ||
+        rowData.stock < 0 ||
+        rowData.stock > 2147483647
+      ) {
+        errors.push({
+          row: rowNumber,
+          message: 'Codigo, precio o stock invalido',
+        });
+
+        continue;
+      }
+
+      if (
+        rawOfferPrice &&
+        (
+          !/^\d+(\.\d{1,2})?$/.test(rawOfferPrice) ||
+          !validMoney(rowData.offerPrice!)
+        )
+      ) {
+        errors.push({
+          row: rowNumber,
+          message: 'Precio de oferta invalido',
+        });
+
+        continue;
+      }
+
+      if (
+        rawPurchaseLimit &&
+        (
+          !/^\d+$/.test(rawPurchaseLimit) ||
+          !Number.isSafeInteger(rowData.purchaseLimit) ||
+          rowData.purchaseLimit! < 1 ||
+          rowData.purchaseLimit! > 2147483647
+        )
+      ) {
+        errors.push({
+          row: rowNumber,
+          message: 'Limite de compra invalido',
+        });
+
         continue;
       }
 
       // 1. Marca: Buscar o crear automáticamente si no existe
       let brand = brandMap.get(rowData.brandName.toLowerCase());
       if (!brand) {
-        brand = await this.brandRepo.save(this.brandRepo.create({ name: rowData.brandName }));
+        brand = await manager.getRepository(Brand).save(manager.getRepository(Brand).create({ name: rowData.brandName }));
         brandMap.set(rowData.brandName.toLowerCase(), brand);
         autoCreatedBrands.add(brand.name);
       }
@@ -938,7 +1218,7 @@ export class ProductService {
       if (rowData.gameName) {
         game = gameMap.get(rowData.gameName.toLowerCase()) || null;
         if (!game) {
-          game = await this.gameRepo.save(this.gameRepo.create({ name: rowData.gameName, showInNavbar: true }));
+          game = await manager.getRepository(Game).save(manager.getRepository(Game).create({ name: rowData.gameName, showInNavbar: true }));
           game.subdivisions = [];
           gameMap.set(rowData.gameName.toLowerCase(), game);
           autoCreatedGames.add(game.name);
@@ -950,7 +1230,7 @@ export class ProductService {
       if (rowData.subdivisionName) {
         subdivision = subdivisionMap.get(rowData.subdivisionName.toLowerCase()) || null;
         if (!subdivision) {
-          subdivision = await this.subdivisionRepo.save(this.subdivisionRepo.create({ name: rowData.subdivisionName }));
+          subdivision = await manager.getRepository(Subdivision).save(manager.getRepository(Subdivision).create({ name: rowData.subdivisionName }));
           subdivisionMap.set(rowData.subdivisionName.toLowerCase(), subdivision);
           autoCreatedSubdivisions.add(subdivision.name);
         }
@@ -963,7 +1243,7 @@ export class ProductService {
           const alreadyLinked = game.subdivisions.some(s => s.id === subdivision!.id || s.name.toLowerCase() === subdivision!.name.toLowerCase());
           if (!alreadyLinked) {
             game.subdivisions.push(subdivision);
-            await this.gameRepo.save(game);
+            await manager.getRepository(Game).save(game);
           }
         }
       }
@@ -973,7 +1253,7 @@ export class ProductService {
       if (rowData.editionName) {
         edition = editionMap.get(rowData.editionName.toLowerCase()) || null;
         if (!edition) {
-          edition = await this.editionRepo.save(this.editionRepo.create({ name: rowData.editionName, game: game || null }));
+          edition = await manager.getRepository(Edition).save(manager.getRepository(Edition).create({ name: rowData.editionName, game: game || null }));
           editionMap.set(rowData.editionName.toLowerCase(), edition);
           autoCreatedEditions.add(edition.name);
         }
@@ -984,13 +1264,54 @@ export class ProductService {
       if (rowData.rarityName) {
         rarity = rarityMap.get(rowData.rarityName.toLowerCase()) || null;
         if (!rarity) {
-          rarity = await this.rarityRepo.save(this.rarityRepo.create({ name: rowData.rarityName }));
+          rarity = await manager.getRepository(Rarity).save(manager.getRepository(Rarity).create({ name: rowData.rarityName }));
           rarityMap.set(rowData.rarityName.toLowerCase(), rarity);
           autoCreatedRarities.add(rarity.name);
         }
       }
 
-      const existingProduct = existingProductsMap.get(rowData.code) || (rowData.barcode ? existingProductsMap.get(rowData.barcode) : undefined);
+      const byCode = productsByCode.get(rowData.code);
+      const byBarcode = rowData.barcode
+        ? productsByBarcode.get(rowData.barcode)
+        : undefined;
+
+      if (
+        byCode &&
+        byBarcode &&
+        byCode.id !== byBarcode.id
+      ) {
+        throw new BadRequestException(
+          `Fila ${rowNumber}: codigo y barcode incompatibles`,
+        );
+      }
+
+      const existingProduct = byCode || byBarcode;
+
+      if (
+        processedCodes.has(rowData.code) ||
+        (
+          rowData.barcode &&
+          processedBarcodes.has(rowData.barcode)
+        ) ||
+        (
+          existingProduct &&
+          processedProductIds.has(existingProduct.id)
+        )
+      ) {
+        throw new BadRequestException(
+          `Fila ${rowNumber}: producto duplicado`,
+        );
+      }
+
+      processedCodes.add(rowData.code);
+
+      if (rowData.barcode) {
+        processedBarcodes.add(rowData.barcode);
+      }
+
+      if (existingProduct) {
+        processedProductIds.add(existingProduct.id);
+      }
 
       if (existingProduct) {
         updatedProductsCount++;
@@ -1061,9 +1382,10 @@ export class ProductService {
 
     // --- Guardar en una transacción ---
     try {
-      const savedProducts = await this.entityManager.transaction(async transactionalEntityManager => {
-        return await transactionalEntityManager.save(Product, productsToUpsert);
-      });
+      const savedProducts = await manager.save(
+        Product,
+        productsToUpsert,
+      );
 
       // Registrar entradas en el Kardex
       const savedProductsMap = new Map(savedProducts.map(p => [p.code, p]));
@@ -1077,7 +1399,7 @@ export class ProductService {
             unitCost: m.unitCost,
             reference: 'Carga Masiva Excel',
             notes: `Ingreso masivo de ${m.quantity} unidades por archivo Excel`,
-          }, { preserveProductCost: true });
+          }, { preserveProductCost: true, manager });
         }
       }
 
@@ -1106,17 +1428,19 @@ export class ProductService {
       if (error instanceof BadRequestException) {
         throw error;
       }
-      throw new BadRequestException(`Ocurrió un error al procesar el archivo: ${error.message}`);
+      throw new BadRequestException('No fue posible completar la carga masiva');
     }
+    });
   }
 
-  async findByIds(ids: number[]): Promise<Product[]> {
+  async findByIds(ids: number[], includeHidden = true): Promise<Product[]> {
     if (!ids || ids.length === 0) {
       return []; // Devuelve un arreglo vacío si no se proporcionan IDs
     }
     return this.productRepo.find({
       where: {
         id: In(ids),
+        ...(!includeHidden ? { isVisible: true } : {}),
       },
     });
   }

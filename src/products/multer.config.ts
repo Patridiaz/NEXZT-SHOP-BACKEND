@@ -1,28 +1,45 @@
-import { diskStorage } from 'multer';
-import { extname } from 'path';
+import { BadRequestException } from '@nestjs/common';
+import { MulterOptions } from '@nestjs/platform-express/multer/interfaces/multer-options.interface';
+import { memoryStorage } from 'multer';
+import { extname } from 'node:path';
+import { MAX_IMAGE_BYTES } from '../common/files/safe-image';
 
-export const multerOptions = {
-  storage: diskStorage({
-    // 1. Dónde guardar los archivos
-    destination: './uploads', 
-    
-    // 2. Cómo nombrar el archivo
-    filename: (req, file, callback) => {
-      const name = file.originalname.split('.')[0];
-      const fileExtName = extname(file.originalname);
-      const randomName = Array(16)
-        .fill(null)
-        .map(() => Math.round(Math.random() * 16).toString(16))
-        .join('');
-      // Genera un nombre como: "mi-imagen-a1b2c3d4e5f6.png"
-      callback(null, `${name}-${randomName}${fileExtName}`);
-    },
-  }),
-  // Opcional: Filtro para aceptar solo imágenes
-  fileFilter: (req, file, callback) => {
-    if (!file.originalname.match(/\.(jpg|jpeg|png|gif)$/)) {
-      return callback(new Error('¡Solo se permiten archivos de imagen!'), false);
+const allowedImages: Record<string, string> = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+};
+
+export const multerOptions: MulterOptions = {
+  storage: memoryStorage(),
+
+  limits: {
+    fileSize: MAX_IMAGE_BYTES,
+    files: 1,
+    fields: 50,
+    fieldSize: 64 * 1024,
+    parts: 51,
+  },
+
+  fileFilter: (_req, file, callback) => {
+    const extension = extname(
+      file.originalname,
+    ).toLowerCase();
+
+    if (
+      !Object.hasOwn(allowedImages, extension) ||
+      allowedImages[extension] !== file.mimetype
+    ) {
+      return callback(
+        new BadRequestException(
+          'Formato de imagen no permitido',
+        ),
+        false,
+      );
     }
+
     callback(null, true);
   },
 };

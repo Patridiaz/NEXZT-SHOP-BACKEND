@@ -13,6 +13,7 @@ import { JwtAuthGuard } from './jwt-auth.guard';
 
 @Module({
   imports: [
+    UsersModule,
     PaymentModule,
     TypeOrmModule.forFeature([User, Order]),
     JwtModule.registerAsync({

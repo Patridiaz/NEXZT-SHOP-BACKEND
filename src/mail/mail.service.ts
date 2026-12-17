@@ -18,20 +18,26 @@ export class MailService {
     this.transporter = nodemailer.createTransport({
       host: host,
       port: port,
+      disableFileAccess: true,
+      disableUrlAccess: true,
+      connectionTimeout: 15000,
+      greetingTimeout: 15000,
+      socketTimeout: 30000,
+      requireTLS: port !== 465,
       secure: port === 465, // true para 465 (SSL), false para 587 (TLS/STARTTLS)
       auth: {
         user: user,
         pass: pass,
       },
       tls: {
-        rejectUnauthorized: false, // Necesario en algunos hostings con cert. autofirmado
+        rejectUnauthorized: true, // Necesario en algunos hostings con cert. autofirmado
       },
     });
 
     // Verificar conexión al iniciar
     this.transporter.verify((error) => {
       if (error) {
-        this.logger.error(`Error de conexión SMTP: ${error.message}`);
+        this.logger.error('Error de conexion SMTP');
       } else {
         this.logger.log(`Servidor de correo listo → ${host}:${port} (${user})`);
       }
@@ -46,7 +52,7 @@ export class MailService {
       if (fs.existsSync(logoPath)) {
         attachments.push({
           filename: 'logo.png',
-          path: logoPath,
+          content: fs.readFileSync(logoPath),
           cid: 'logo' // Referenciado en el HTML como <img src="cid:logo">
         });
       }
@@ -58,10 +64,20 @@ export class MailService {
         html,
         attachments
       });
-      this.logger.log(`Email enviado a ${to}: ${subject}`);
+      this.logger.log('Email enviado correctamente');
     } catch (error) {
-      this.logger.error(`Error enviando email a ${to}`, error.stack);
+      this.logger.error('Error enviando correo SMTP');
     }
+  }
+
+
+  private escapeHtml(value: unknown): string {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   private getBaseTemplate(content: string) {
@@ -100,7 +116,7 @@ export class MailService {
 
   async sendWelcomeEmail(userEmail: string, userName: string) {
     const content = `
-      <h2>¡Bienvenido a Nextz, ${userName}!</h2>
+      <h2>¡Bienvenido a Nextz, ${this.escapeHtml(userName)}!</h2>
       <p>Estamos muy felices de tenerte con nosotros. Tu cuenta ha sido creada exitosamente.</p>
       <p>Ya puedes empezar a explorar nuestra tienda y encontrar los mejores productos.</p>
       <a href="https://nextz.cl" class="button">Ir a la tienda</a>
@@ -112,10 +128,10 @@ export class MailService {
     const localeTotal = new Intl.NumberFormat('es-CL', { style: 'currency', currency: 'CLP' }).format(total);
     const content = `
       <h2>¡Pago Confirmado!</h2>
-      <p>Hola ${userName}, hemos recibido correctamente el pago de tu orden <span class="highlight">#${orderCode}</span>.</p>
+      <p>Hola ${this.escapeHtml(userName)}, hemos recibido correctamente el pago de tu orden <span class="highlight">#${orderCode}</span>.</p>
       <p>Total pagado: <span class="highlight">${localeTotal}</span></p>
       <p>Estamos preparando tu pedido. Te avisaremos cuando haya novedades en el despacho.</p>
-      <a href="https://nextz.cl/orders/${orderCode}" class="button">Ver mi pedido</a>
+      <a href="https://nextz.cl/orders/${encodeURIComponent(orderCode)}" class="button">Ver mi pedido</a>
     `;
     await this.sendMail(userEmail, `Pago Recibido - Orden #${orderCode}`, this.getBaseTemplate(content));
   }
@@ -123,9 +139,9 @@ export class MailService {
   async sendOrderStatusUpdateEmail(userEmail: string, userName: string, orderCode: string, status: string) {
     const content = `
       <h2>Actualización de tu pedido</h2>
-      <p>Hola ${userName}, el estado de tu pedido <span class="highlight">#${orderCode}</span> ha cambiado a: <span class="highlight">${status}</span>.</p>
+      <p>Hola ${this.escapeHtml(userName)}, el estado de tu pedido <span class="highlight">#${orderCode}</span> ha cambiado a: <span class="highlight">${this.escapeHtml(status)}</span>.</p>
       <p>Puedes seguir el detalle en tiempo real desde tu perfil.</p>
-      <a href="https://nextz.cl/orders/${orderCode}" class="button">Ver seguimiento</a>
+      <a href="https://nextz.cl/orders/${encodeURIComponent(orderCode)}" class="button">Ver seguimiento</a>
     `;
     await this.sendMail(userEmail, `Actualización de Orden #${orderCode}`, this.getBaseTemplate(content));
   }
@@ -136,7 +152,7 @@ export class MailService {
 
     const content = `
       <h2>Recuperación de Contraseña</h2>
-      <p>Hola ${userName}, has solicitado restablecer tu contraseña en Nextz.</p>
+      <p>Hola ${this.escapeHtml(userName)}, has solicitado restablecer tu contraseña en Nextz.</p>
       <p>Haz clic en el siguiente botón para continuar con el proceso. Este enlace expirará en 1 hora.</p>
       <a href="${resetUrl}" class="button">Restablecer Contraseña</a>
       <p>Si no solicitaste este cambio, puedes ignorar este correo de forma segura.</p>
@@ -154,7 +170,7 @@ export class MailService {
     const localeAmount = new Intl.NumberFormat('es-CL', { style: 'currency', currency: 'CLP' }).format(amount);
     const content = `
       <h2>Pedido Cancelado</h2>
-      <p>Hola ${userName}, te informamos que tu pedido <span class="highlight">#${orderCode}</span> ha sido cancelado por el administrador.</p>
+      <p>Hola ${this.escapeHtml(userName)}, te informamos que tu pedido <span class="highlight">#${orderCode}</span> ha sido cancelado por el administrador.</p>
       <table style="width: 100%; border-collapse: collapse; margin: 20px 0;">
         <tr>
           <td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: 600;">N° Pedido:</td>
@@ -166,10 +182,10 @@ export class MailService {
         </tr>
         <tr>
           <td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: 600;">Motivo:</td>
-          <td style="padding: 8px; border-bottom: 1px solid #eee;">${reason}</td>
+          <td style="padding: 8px; border-bottom: 1px solid #eee;">${this.escapeHtml(reason)}</td>
         </tr>
       </table>
-      <p>Nextz se pondrá en contacto contigo vía telefónica o al correo electrónico ingresado al momento de tu compra para coordinar la devolución de tu dinero.</p>
+      <p>Si corresponde una devolución de dinero, Nextz se pondrá en contacto contigo para coordinarla.</p>
       <p>Si tienes alguna consulta, no dudes en contactarnos.</p>
     `;
     await this.sendMail(userEmail, `Pedido #${orderCode} Cancelado - Nextz`, this.getBaseTemplate(content));
@@ -189,10 +205,10 @@ export class MailService {
             : '-';
         return `
         <tr style="border-bottom: 1px solid #e2e8f0;">
-          <td style="padding: 10px 8px; font-family: monospace; font-size: 13px; font-weight: bold; color: #0f172a;">${p.code}</td>
+          <td style="padding: 10px 8px; font-family: monospace; font-size: 13px; font-weight: bold; color: #0f172a;">${this.escapeHtml(p.code)}</td>
           <td style="padding: 10px 8px; font-size: 13px; color: #1e293b;">
-            <strong>${p.name}</strong>
-            ${p.brandName ? `<br><span style="font-size: 11px; color: #64748b;">Marca: ${p.brandName}</span>` : ''}
+            <strong>${this.escapeHtml(p.name)}</strong>
+            ${p.brandName ? `<br><span style="font-size: 11px; color: #64748b;">Marca: ${this.escapeHtml(p.brandName)}</span>` : ''}
           </td>
           <td style="padding: 10px 8px; text-align: center;">
             <span style="display: inline-block; padding: 4px 10px; background-color: #fee2e2; color: #dc2626; border-radius: 6px; font-weight: bold; font-size: 13px;">
@@ -266,10 +282,10 @@ export class MailService {
             : '-';
         return `
         <tr style="border-bottom: 1px solid #e2e8f0;">
-          <td style="padding: 10px 8px; font-family: monospace; font-size: 13px; font-weight: bold; color: #0f172a;">${p.code}</td>
+          <td style="padding: 10px 8px; font-family: monospace; font-size: 13px; font-weight: bold; color: #0f172a;">${this.escapeHtml(p.code)}</td>
           <td style="padding: 10px 8px; font-size: 13px; color: #1e293b;">
-            <strong>${p.name}</strong>
-            ${p.brandName ? `<br><span style="font-size: 11px; color: #64748b;">Marca: ${p.brandName}</span>` : ''}
+            <strong>${this.escapeHtml(p.name)}</strong>
+            ${p.brandName ? `<br><span style="font-size: 11px; color: #64748b;">Marca: ${this.escapeHtml(p.brandName)}</span>` : ''}
           </td>
           <td style="padding: 10px 8px; text-align: center;">
             <span style="display: inline-block; padding: 4px 10px; background-color: #fef3c7; color: #b45309; border-radius: 6px; font-weight: bold; font-size: 13px;">
