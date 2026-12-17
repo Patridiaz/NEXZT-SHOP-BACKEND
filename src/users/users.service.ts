@@ -1,4 +1,8 @@
-import { Injectable } from '@nestjs/common';
+import {
+  Injectable,
+  ConflictException,
+  BadRequestException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { User, UserRole } from './user.entity';
@@ -34,13 +38,87 @@ export class UsersService {
   }
 
   async update(id: number, data: Partial<User>): Promise<User | null> {
+    if (
+      !Number.isSafeInteger(id) ||
+      id <= 0 ||
+      id > 2147483647
+    ) {
+      throw new BadRequestException('Usuario invalido');
+    }
+
     const updateData = { ...data };
 
     if (updateData.password) {
-      updateData.password = await bcrypt.hash(updateData.password, 10);
+      updateData.password = await bcrypt.hash(
+        updateData.password, 10,
+      );
     }
 
-    await this.usersRepository.update(id, updateData);
-    return this.findById(id);
+    return this.usersRepository.manager.transaction(
+      async manager => {
+        const repository = manager.getRepository(User);
+
+        await manager.query(
+          'SELECT pg_advisory_xact_lock(731207)',
+        );
+
+        const current = await repository.findOne({
+          where: { id },
+          lock: { mode: 'pessimistic_write' },
+        });
+
+        if (!current) {
+          return null;
+        }
+
+        const nextRole =
+          updateData.role ?? current.role;
+
+        const nextActive =
+          updateData.isActive ?? current.isActive;
+
+        if (
+          current.role === UserRole.ADMIN &&
+          current.isActive &&
+          (
+            nextRole !== UserRole.ADMIN ||
+            !nextActive
+          )
+        ) {
+          const activeAdmins = await repository.count({
+            where: {
+              role: UserRole.ADMIN,
+              isActive: true,
+            },
+          });
+
+          if (activeAdmins <= 1) {
+            throw new ConflictException(
+              'No se puede desactivar o modificar el rol del ultimo administrador activo',
+            );
+          }
+        }
+
+        if (
+          updateData.password ||
+          (
+            updateData.email !== undefined &&
+            updateData.email !== current.email
+          ) ||
+          nextActive === false
+        ) {
+          updateData.resetPasswordToken = null;
+          updateData.resetPasswordExpires = null;
+        }
+
+        if (Object.keys(updateData).length > 0) {
+          await repository.update(id, updateData);
+        }
+
+        return repository.findOne({
+          where: { id },
+        });
+      },
+    );
   }
 }

@@ -1,3 +1,5 @@
+import { ConfigService } from '@nestjs/config';
+import { createSessionBinding } from './session-binding';
 import {
   ConflictException,
   Injectable,
@@ -28,6 +30,7 @@ export class AuthService {
     private userRepo: Repository<User>,
 
     private jwtService: JwtService,
+    private config: ConfigService,
     private paymentService: PaymentService,
 
     @InjectRepository(Order)
@@ -47,12 +50,24 @@ export class AuthService {
       return null;
     }
 
-    return toSafeUser(user);
+    return {
+      ...toSafeUser(user),
+      sessionBinding: createSessionBinding(
+        user,
+        this.config.getOrThrow<string>('JWT_SECRET'),
+      ),
+    };
   }
 
-  async login(user: ReturnType<typeof toSafeUser>) {
+  async login(
+    authenticated: ReturnType<typeof toSafeUser> & {
+      sessionBinding: string;
+    },
+  ) {
+    const { sessionBinding, ...user } = authenticated;
     const payload = {
       sub: user.id,
+      sb: sessionBinding,
       email: user.email,
       role: user.role,
       name: user.name,

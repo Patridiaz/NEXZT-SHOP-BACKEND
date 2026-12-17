@@ -1,3 +1,8 @@
+import {
+  createSecurityHeaders,
+  createHttpRateLimits,
+} from './common/security/http-security';
+
 import { NestFactory, Reflector } from '@nestjs/core'; // 👈 1. Importar Reflector
 import { AppModule } from './app.module';
 import { JwtAuthGuard } from './auth/jwt-auth.guard'; // 👈 2. Importar tu guardia
@@ -13,6 +18,8 @@ async function bootstrap() {
   app.set('trust proxy', 1);
 
   // Configuración de CORS, archivos estáticos, etc.
+  app.use(createSecurityHeaders());
+
   app.enableCors({
    origin: (process.env.CORS_ORIGINS || '')
     .split(',')
@@ -21,6 +28,11 @@ async function bootstrap() {
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE',
     credentials: true,
   });
+  const rateLimits = createHttpRateLimits();
+
+  app.use(rateLimits.general);
+  app.use('/auth', rateLimits.authentication);
+
   app.useStaticAssets(join(__dirname, '..', 'uploads'), {
     prefix: '/uploads/',
     index: false,
