@@ -1,3 +1,4 @@
+import { PrepareSaleReturnDto } from './dto/prepare-sale-return.dto';
 import {
   Injectable,
   BadRequestException,
@@ -177,6 +178,29 @@ export class SaleReturnsService {
           );
         }
 
+        const [reserved] = await manager.query(
+          `SELECT EXISTS (
+             SELECT 1
+             FROM sale_return_requests
+             WHERE id = $1
+             OR (
+               order_id = $2
+               AND status IN (
+                 'PREPARED',
+                 'REFUND_IN_PROGRESS',
+                 'REVIEW'
+               )
+             )
+           ) AS blocked`,
+          [requestId, orderId],
+        );
+
+        if (reserved.blocked) {
+          throw new ConflictException(
+            'La venta tiene una reserva o UUID registrado',
+          );
+        }
+
         return this.registerReturn(
           manager,
           order,
@@ -189,6 +213,575 @@ export class SaleReturnsService {
             refundMethod: dto.refundMethod,
             items,
           },
+        );
+      },
+    );
+  }
+
+  async preparePosReturn(
+    orderId: number,
+    input: PrepareSaleReturnDto,
+    adminId: number,
+  ) {
+    if (
+      !Number.isSafeInteger(adminId) ||
+      adminId <= 0
+    ) {
+      throw new ForbiddenException();
+    }
+
+    if (
+      !Number.isSafeInteger(orderId) ||
+      orderId <= 0 ||
+      orderId > 2147483647
+    ) {
+      throw new BadRequestException(
+        'Orden invalida',
+      );
+    }
+
+    const dto = plainToInstance(
+      PrepareSaleReturnDto, input,
+    );
+
+    if (
+      !dto ||
+      validateSync(dto, {
+        whitelist: true,
+        forbidNonWhitelisted: true,
+        forbidUnknownValues: true,
+      }).length
+    ) {
+      throw new BadRequestException(
+        'Solicitud de devolucion invalida',
+      );
+    }
+
+    const reason = dto.reason.trim();
+    const reference = null;
+
+    if (!reason) {
+      throw new BadRequestException(
+        'Motivo de devolucion invalido',
+      );
+    }
+
+    const requestId = dto.requestId.toLowerCase();
+
+    const items = [...dto.items]
+      .sort((a, b) => a.orderItemId - b.orderItemId)
+      .map(item => ({
+        orderItemId: item.orderItemId,
+        quantity: item.quantity,
+        restockQuantity: item.restockQuantity,
+      }));
+
+    if (items.some(
+      item => item.restockQuantity > item.quantity,
+    )) {
+      throw new BadRequestException(
+        'Cantidad a reincorporar invalida',
+      );
+    }
+
+    const requestHash = createHash('sha256')
+      .update(JSON.stringify({
+        orderId,
+        adminId,
+        reason,
+        refundMethod: dto.refundMethod,
+        reference,
+        items,
+      }))
+      .digest('hex');
+
+    return this.entityManager.transaction(
+      async manager => {
+        const admin = await manager.findOne(User, {
+          where: { id: adminId },
+          loadEagerRelations: false,
+        });
+
+        if (
+          !admin ||
+          !admin.isActive ||
+          admin.role !== UserRole.ADMIN
+        ) {
+          throw new ForbiddenException();
+        }
+
+        await manager.query(
+          'SELECT pg_advisory_xact_lock(731206, hashtext($1::text))',
+          [requestId],
+        );
+
+        const [existing] = await manager.query(
+          `SELECT id, order_id, admin_id, request_hash
+           FROM sale_return_requests
+           WHERE id = $1`,
+          [requestId],
+        );
+
+        if (existing) {
+          if (
+            existing.order_id !== orderId ||
+            existing.admin_id !== adminId ||
+            existing.request_hash !== requestHash
+          ) {
+            throw new ConflictException(
+              'Solicitud de devolucion en conflicto',
+            );
+          }
+
+          return this.getRequestResult(manager, requestId);
+        }
+
+        const [completed] = await manager.query(
+          'SELECT id FROM sale_returns WHERE request_id = $1',
+          [requestId],
+        );
+
+        if (completed) {
+          throw new ConflictException(
+            'UUID de devolucion ya utilizado',
+          );
+        }
+
+        const [order] = await manager.query(
+          `SELECT id, "orderCode", channel,
+                  status, total, "paymentMethod"
+           FROM "order"
+           WHERE id = $1
+           FOR UPDATE`,
+          [orderId],
+        );
+
+        if (!order) {
+          throw new NotFoundException(
+            'Venta no encontrada',
+          );
+        }
+
+        if (
+          order.channel !== 'POS' ||
+          order.status !== 'PAGADO'
+        ) {
+          throw new BadRequestException(
+            'Se requiere una venta POS pagada',
+          );
+        }
+
+        if (dto.refundMethod !== order.paymentMethod) {
+          throw new BadRequestException(
+            'Metodo de devolucion distinto al pago original',
+          );
+        }
+
+        return this.registerReturn(
+          manager,
+          order,
+          admin,
+          {
+            requestId,
+            requestHash,
+            reason,
+            reference,
+            refundMethod: dto.refundMethod,
+            items,
+          },
+          true,
+        );
+      },
+    );
+  }
+
+  async startPosRefund(
+    requestId: string,
+    adminId: number,
+  ) {
+    if (
+      !Number.isSafeInteger(adminId) ||
+      adminId <= 0
+    ) {
+      throw new ForbiddenException();
+    }
+
+    if (
+      typeof requestId !== 'string' ||
+      requestId.length !== 36 ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)
+    ) {
+      throw new BadRequestException('UUID invalido');
+    }
+
+    requestId = requestId.toLowerCase();
+
+    return this.entityManager.transaction(
+      async manager => {
+        const admin = await manager.findOne(User, {
+          where: { id: adminId },
+          loadEagerRelations: false,
+        });
+
+        if (
+          !admin ||
+          !admin.isActive ||
+          admin.role !== UserRole.ADMIN
+        ) {
+          throw new ForbiddenException();
+        }
+
+        await manager.query(
+          'SELECT pg_advisory_xact_lock(731206, hashtext($1::text))',
+          [requestId],
+        );
+
+        const [request] = await manager.query(
+          `SELECT id, admin_id, status
+           FROM sale_return_requests
+           WHERE id = $1
+           FOR UPDATE`,
+          [requestId],
+        );
+
+        if (!request || request.admin_id !== adminId) {
+          throw new NotFoundException(
+            'Solicitud no encontrada',
+          );
+        }
+
+        if (request.status !== 'PREPARED') {
+          throw new ConflictException(
+            'Solicitud no disponible para iniciar reembolso',
+          );
+        }
+
+        const updated = await manager.query(
+          `WITH started AS (
+             UPDATE sale_return_requests
+             SET status = 'REFUND_IN_PROGRESS',
+                 refund_started_at = clock_timestamp(),
+                 updated_at = clock_timestamp()
+             WHERE id = $1
+             AND status = 'PREPARED'
+             AND refund_started_at IS NULL
+             AND expires_at > clock_timestamp()
+             RETURNING id
+           )
+           SELECT id FROM started`,
+          [requestId],
+        );
+
+        if (!updated.length) {
+          throw new ConflictException(
+            'Reserva vencida o no disponible',
+          );
+        }
+
+        return this.getRequestResult(
+          manager, requestId,
+        );
+      },
+    );
+  }
+
+  async confirmPosRefund(
+    requestId: string,
+    adminId: number,
+    refundConfirmed: boolean,
+    refundReference?: string,
+  ) {
+    if (
+      !Number.isSafeInteger(adminId) ||
+      adminId <= 0
+    ) {
+      throw new ForbiddenException();
+    }
+
+    if (
+      typeof requestId !== 'string' ||
+      requestId.length !== 36 ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)
+    ) {
+      throw new BadRequestException('UUID invalido');
+    }
+
+    if (refundConfirmed !== true) {
+      throw new BadRequestException(
+        'Debe confirmar la devolucion del dinero',
+      );
+    }
+
+    if (
+      refundReference !== undefined &&
+      (
+        typeof refundReference !== 'string' ||
+        refundReference.length > 150
+      )
+    ) {
+      throw new BadRequestException(
+        'Referencia invalida',
+      );
+    }
+
+    const reference = refundReference?.trim() || null;
+
+    requestId = requestId.toLowerCase();
+
+    return this.entityManager.transaction(
+      async manager => {
+        const admin = await manager.findOne(User, {
+          where: { id: adminId },
+          loadEagerRelations: false,
+        });
+
+        if (
+          !admin ||
+          !admin.isActive ||
+          admin.role !== UserRole.ADMIN
+        ) {
+          throw new ForbiddenException();
+        }
+
+        await manager.query(
+          'SELECT pg_advisory_xact_lock(731206, hashtext($1::text))',
+          [requestId],
+        );
+
+        const [request] = await manager.query(
+          `SELECT *
+           FROM sale_return_requests
+           WHERE id = $1
+           FOR UPDATE`,
+          [requestId],
+        );
+
+        if (!request || request.admin_id !== adminId) {
+          throw new NotFoundException(
+            'Solicitud no encontrada',
+          );
+        }
+
+        if (request.status === 'COMPLETED') {
+          if (request.refund_reference !== reference) {
+            throw new ConflictException(
+              'Referencia de confirmacion diferente',
+            );
+          }
+
+          return this.getResult(
+            manager,
+            request.completed_return_id,
+          );
+        }
+
+        if (request.status !== 'REFUND_IN_PROGRESS') {
+          throw new ConflictException(
+            'Reembolso no iniciado',
+          );
+        }
+
+        if (
+          request.refund_method !== 'EFECTIVO' &&
+          !reference
+        ) {
+          throw new BadRequestException(
+            'Referencia de reembolso requerida',
+          );
+        }
+
+        const [order] = await manager.query(
+          `SELECT id, "orderCode", channel,
+                  status, total, "paymentMethod"
+           FROM "order"
+           WHERE id = $1
+           FOR UPDATE`,
+          [request.order_id],
+        );
+
+        if (
+          !order ||
+          order.channel !== 'POS' ||
+          order.status !== 'PAGADO' ||
+          order.paymentMethod !== request.refund_method
+        ) {
+          throw new ConflictException(
+            'Venta original inconsistente',
+          );
+        }
+
+        const reservedItems = await manager.query(
+          `SELECT order_item_id, quantity,
+                  restock_quantity, unit_price,
+                  unit_cost, sale_kardex_id
+           FROM sale_return_request_items
+           WHERE request_id = $1
+           ORDER BY order_item_id`,
+          [requestId],
+        );
+
+        if (!reservedItems.length) {
+          throw new ConflictException(
+            'Reserva sin productos',
+          );
+        }
+
+        const items = reservedItems.map(item => ({
+          orderItemId: item.order_item_id,
+          quantity: item.quantity,
+          restockQuantity: item.restock_quantity,
+        }));
+
+        const result = await this.registerReturn(
+          manager,
+          order,
+          admin,
+          {
+            requestId,
+            requestHash: createHash('sha256')
+              .update(JSON.stringify({
+                orderId: order.id,
+                adminId,
+                reason: request.reason,
+                refundMethod: request.refund_method,
+                reference,
+                items,
+              }))
+              .digest('hex'),
+            reason: request.reason,
+            reference,
+            refundMethod: request.refund_method,
+            items,
+          },
+          false,
+          requestId,
+        );
+
+        if (
+          result.amount !== Number(request.amount) ||
+          !('id' in result)
+        ) {
+          throw new ConflictException(
+            'Monto de devolucion inconsistente',
+          );
+        }
+
+        const finalItems = await manager.query(
+          `SELECT order_item_id, quantity,
+                  restock_quantity, unit_price,
+                  unit_cost, sale_kardex_id
+           FROM sale_return_items
+           WHERE return_id = $1
+           ORDER BY order_item_id`,
+          [result.id],
+        );
+
+        if (
+          JSON.stringify(finalItems) !==
+          JSON.stringify(reservedItems)
+        ) {
+          throw new ConflictException(
+            'Detalle de devolucion inconsistente',
+          );
+        }
+
+        await manager.query(
+          `UPDATE sale_return_requests
+           SET status = 'COMPLETED',
+               refund_reference = $2,
+               completed_return_id = $3,
+               completed_at = clock_timestamp(),
+               updated_at = clock_timestamp()
+           WHERE id = $1`,
+          [requestId, reference, result.id],
+        );
+
+        return result;
+      },
+    );
+  }
+
+  async cancelPosReturnRequest(
+    requestId: string,
+    adminId: number,
+  ) {
+    if (
+      !Number.isSafeInteger(adminId) ||
+      adminId <= 0
+    ) {
+      throw new ForbiddenException();
+    }
+
+    if (
+      typeof requestId !== 'string' ||
+      requestId.length !== 36 ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)
+    ) {
+      throw new BadRequestException('UUID invalido');
+    }
+
+    requestId = requestId.toLowerCase();
+
+    return this.entityManager.transaction(
+      async manager => {
+        const admin = await manager.findOne(User, {
+          where: { id: adminId },
+          loadEagerRelations: false,
+        });
+
+        if (
+          !admin ||
+          !admin.isActive ||
+          admin.role !== UserRole.ADMIN
+        ) {
+          throw new ForbiddenException();
+        }
+
+        await manager.query(
+          'SELECT pg_advisory_xact_lock(731206, hashtext($1::text))',
+          [requestId],
+        );
+
+        const [request] = await manager.query(
+          `SELECT id, admin_id, status,
+                  refund_started_at
+           FROM sale_return_requests
+           WHERE id = $1
+           FOR UPDATE`,
+          [requestId],
+        );
+
+        if (!request || request.admin_id !== adminId) {
+          throw new NotFoundException(
+            'Solicitud no encontrada',
+          );
+        }
+
+        if (request.status === 'CANCELLED') {
+          return this.getRequestResult(
+            manager, requestId,
+          );
+        }
+
+        if (
+          request.status !== 'PREPARED' ||
+          request.refund_started_at !== null
+        ) {
+          throw new ConflictException(
+            'No se puede cancelar esta solicitud',
+          );
+        }
+
+        await manager.query(
+          `UPDATE sale_return_requests
+           SET status = 'CANCELLED',
+               updated_at = clock_timestamp()
+           WHERE id = $1`,
+          [requestId],
+        );
+
+        return this.getRequestResult(
+          manager, requestId,
         );
       },
     );
@@ -210,6 +803,8 @@ export class SaleReturnsService {
         restockQuantity: number;
       }[];
     },
+    prepareOnly = false,
+    excludeReservationId: string | null = null,
   ) {
     const [legacy] = await manager.query(
       `SELECT EXISTS (
@@ -255,10 +850,26 @@ export class SaleReturnsService {
     }
 
     const [previous] = await manager.query(
-      `SELECT COALESCE(SUM(amount), 0) AS total
-       FROM sale_returns
-       WHERE order_id = $1`,
-      [order.id],
+      `SELECT (
+         COALESCE((
+           SELECT SUM(amount)
+           FROM sale_returns
+           WHERE order_id = $1
+         ), 0)
+         +
+         COALESCE((
+           SELECT SUM(amount)
+           FROM sale_return_requests
+           WHERE order_id = $1
+           AND id IS DISTINCT FROM $2::uuid
+           AND status IN (
+             'PREPARED',
+             'REFUND_IN_PROGRESS',
+             'REVIEW'
+           )
+         ), 0)
+       ) AS total`,
+      [order.id, excludeReservationId],
     );
 
     const details: {
@@ -285,10 +896,28 @@ export class SaleReturnsService {
       }
 
       const [returned] = await manager.query(
-        `SELECT COALESCE(SUM(quantity), 0) AS total
-         FROM sale_return_items
-         WHERE order_item_id = $1`,
-        [line.id],
+        `SELECT (
+           COALESCE((
+             SELECT SUM(quantity)
+             FROM sale_return_items
+             WHERE order_item_id = $1
+           ), 0)
+           +
+           COALESCE((
+             SELECT SUM(i.quantity)
+             FROM sale_return_request_items i
+             JOIN sale_return_requests r
+               ON r.id = i.request_id
+             WHERE i.order_item_id = $1
+             AND r.id IS DISTINCT FROM $2::uuid
+             AND r.status IN (
+               'PREPARED',
+               'REFUND_IN_PROGRESS',
+               'REVIEW'
+             )
+           ), 0)
+         ) AS total`,
+        [line.id, excludeReservationId],
       );
 
       const soldQuantity = Number(line.quantity);
@@ -370,6 +999,54 @@ export class SaleReturnsService {
       );
     }
 
+    if (prepareOnly) {
+      await manager.query(
+        `INSERT INTO sale_return_requests (
+           id, request_hash, order_id,
+           admin_id, admin_email, amount,
+           reason, refund_method, expires_at
+         )
+         VALUES (
+           $1,$2,$3,$4,$5,$6,$7,$8,
+           NOW() + INTERVAL '15 minutes'
+         )`,
+        [
+          request.requestId,
+          request.requestHash,
+          order.id,
+          admin.id,
+          admin.email,
+          amount,
+          request.reason,
+          request.refundMethod,
+        ],
+      );
+
+      for (const item of details) {
+        await manager.query(
+          `INSERT INTO sale_return_request_items (
+             request_id, order_item_id,
+             quantity, restock_quantity,
+             unit_price, unit_cost, sale_kardex_id
+           )
+           VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+          [
+            request.requestId,
+            item.orderItemId,
+            item.quantity,
+            item.restockQuantity,
+            item.unitPrice,
+            item.unitCost,
+            item.saleKardexId,
+          ],
+        );
+      }
+
+      return this.getRequestResult(
+        manager, request.requestId,
+      );
+    }
+
     const [header] = await manager.query(
       `INSERT INTO sale_returns (
          request_id, request_hash, order_id,
@@ -442,6 +1119,49 @@ export class SaleReturnsService {
     }
 
     return this.getResult(manager, header.id);
+  }
+
+  private async getRequestResult(
+    manager: EntityManager,
+    requestId: string,
+  ) {
+    const [header] = await manager.query(
+      `SELECT id, order_id, admin_id,
+              amount, status, reason,
+              refund_method, created_at,
+              expires_at, completed_return_id
+       FROM sale_return_requests
+       WHERE id = $1`,
+      [requestId],
+    );
+
+    const items = await manager.query(
+      `SELECT order_item_id, quantity,
+              restock_quantity, unit_price
+       FROM sale_return_request_items
+       WHERE request_id = $1
+       ORDER BY order_item_id`,
+      [requestId],
+    );
+
+    return {
+      requestId: header.id,
+      orderId: header.order_id,
+      adminId: header.admin_id,
+      amount: Number(header.amount),
+      status: header.status,
+      reason: header.reason,
+      refundMethod: header.refund_method,
+      createdAt: header.created_at,
+      expiresAt: header.expires_at,
+      completedReturnId: header.completed_return_id,
+      items: items.map(item => ({
+        orderItemId: item.order_item_id,
+        quantity: item.quantity,
+        restockQuantity: item.restock_quantity,
+        unitPrice: Number(item.unit_price),
+      })),
+    };
   }
 
   private async getResult(

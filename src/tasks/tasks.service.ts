@@ -172,6 +172,52 @@ export class TasksService {
     }
   }
 
+
+  @Cron(CronExpression.EVERY_MINUTE)
+  async handleExpiredReturnRequests() {
+    try {
+      const [result] = await this.orderRepo.manager.query(`
+        WITH expired AS (
+          SELECT id
+          FROM sale_return_requests
+          WHERE status = 'PREPARED'
+          AND refund_started_at IS NULL
+          AND expires_at <= NOW()
+          ORDER BY expires_at, id
+          LIMIT 100
+          FOR UPDATE SKIP LOCKED
+        ),
+        updated AS (
+          UPDATE sale_return_requests r
+          SET status = 'EXPIRED',
+              updated_at = NOW()
+          FROM expired e
+          WHERE r.id = e.id
+          AND r.status = 'PREPARED'
+          AND r.refund_started_at IS NULL
+          RETURNING r.id
+        )
+        SELECT COUNT(*)::int AS total
+        FROM updated
+      `);
+
+      if (result.total > 0) {
+        this.logger.log(
+          `Reservas de devolucion expiradas: ${result.total}`,
+        );
+      }
+
+      return result.total;
+
+    } catch {
+      this.logger.error(
+        'Error procesando reservas de devolucion expiradas',
+      );
+
+      return 0;
+    }
+  }
+
   @Cron(CronExpression.EVERY_HOUR)
   async handlePeriodicStockAlerts() {
     this.logger.log(

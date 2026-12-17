@@ -2820,4 +2820,753 @@ integration('Integracion de pagos PostgreSQL', () => {
     expect(order.status).toBe('PAGADO');
   });
 
+
+  async function reservationFixture() {
+    const fixture = await returnFixture();
+
+    const { refundConfirmed, refundReference, ...prepare } =
+      fixture.request;
+
+    return { ...fixture, prepare };
+  }
+
+  it('prepara reserva POS sin modificar inventario', async () => {
+    const { f, seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    const result = await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    expect(result.status).toBe('PREPARED');
+    expect(result.amount).toBe(2000);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+
+    const [count] = await db.query(
+      'SELECT COUNT(*)::int AS total FROM sale_returns WHERE order_id = $1',
+      [sale.id],
+    );
+
+    expect(count.total).toBe(0);
+  });
+
+  it('no duplica reservas POS con igual UUID', async () => {
+    const { seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    const first = await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    const second = await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    expect(second).toEqual(first);
+  });
+
+  it('rechaza reservas POS superiores al saldo', async () => {
+    const { seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    await expect(
+      returns.preparePosReturn(
+        sale.id,
+        { ...prepare, requestId: randomUUID() },
+        seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('protege reservas POS simultaneas', async () => {
+    const { seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    const results = await Promise.allSettled([
+      returns.preparePosReturn(
+        sale.id, prepare, seller.id,
+      ),
+      returns.preparePosReturn(
+        sale.id,
+        { ...prepare, requestId: randomUUID() },
+        seller.id,
+      ),
+    ]);
+
+    expect(
+      results.filter(r => r.status === 'fulfilled'),
+    ).toHaveLength(1);
+
+    const rejected = results.filter(
+      r => r.status === 'rejected',
+    );
+
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]).toMatchObject({
+      reason: { status: 409 },
+    });
+  });
+
+  it('bloquea devolucion directa con reserva activa', async () => {
+    const { seller, sale, returns, prepare, request } =
+      await reservationFixture();
+
+    await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    await expect(
+      returns.createPosReturn(
+        sale.id,
+        { ...request, requestId: randomUUID() },
+        seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('permite reservar saldo restante de venta POS', async () => {
+    const { seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    const first = await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    const second = await returns.preparePosReturn(
+      sale.id,
+      {
+        ...prepare,
+        requestId: randomUUID(),
+        items: [{
+          ...prepare.items[0],
+          quantity: 1,
+          restockQuantity: 1,
+        }],
+      },
+      seller.id,
+    );
+
+    expect(first.amount + second.amount).toBe(3000);
+  });
+
+  it('rechaza reserva con UUID y motivo modificado', async () => {
+    const { seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    await expect(
+      returns.preparePosReturn(
+        sale.id,
+        { ...prepare, reason: 'Motivo diferente' },
+        seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('considera devoluciones anteriores al reservar', async () => {
+    const { seller, sale, returns, prepare, request } =
+      await reservationFixture();
+
+    await returns.createPosReturn(
+      sale.id, request, seller.id,
+    );
+
+    await expect(
+      returns.preparePosReturn(
+        sale.id,
+        { ...prepare, requestId: randomUUID() },
+        seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+
+  it('inicia reembolso POS reservado', async () => {
+    const { f, seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    const result = await returns.startPosRefund(
+      prepare.requestId, seller.id,
+    );
+
+    expect(result.status).toBe('REFUND_IN_PROGRESS');
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+  });
+
+  it('impide iniciar dos veces el mismo reembolso', async () => {
+    const { seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    await returns.startPosRefund(
+      prepare.requestId, seller.id,
+    );
+
+    await expect(
+      returns.startPosRefund(
+        prepare.requestId, seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('protege inicio simultaneo de reembolso POS', async () => {
+    const { seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 5 }, () =>
+        returns.startPosRefund(
+          prepare.requestId, seller.id,
+        ),
+      ),
+    );
+
+    expect(
+      results.filter(r => r.status === 'fulfilled'),
+    ).toHaveLength(1);
+
+    expect(
+      results.filter(r => r.status === 'rejected'),
+    ).toHaveLength(4);
+  });
+
+  it('rechaza iniciar reembolso de reserva vencida', async () => {
+    const { seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    await db.query(
+      `UPDATE sale_return_requests
+       SET created_at = NOW() - INTERVAL '20 minutes',
+           expires_at = NOW() - INTERVAL '5 minutes'
+       WHERE id = $1`,
+      [prepare.requestId],
+    );
+
+    await expect(
+      returns.startPosRefund(
+        prepare.requestId, seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('rechaza iniciar reembolso por otro administrador', async () => {
+    const { seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    const other = await reservationFixture();
+
+    expect(other.seller.id).not.toBe(seller.id);
+
+    await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    await expect(
+      returns.startPosRefund(
+        prepare.requestId, other.seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 404 });
+  });
+
+
+  async function startedRefundFixture() {
+    const fixture = await reservationFixture();
+
+    await fixture.returns.preparePosReturn(
+      fixture.sale.id,
+      fixture.prepare,
+      fixture.seller.id,
+    );
+
+    await fixture.returns.startPosRefund(
+      fixture.prepare.requestId,
+      fixture.seller.id,
+    );
+
+    return fixture;
+  }
+
+  it('confirma devolucion POS reservada', async () => {
+    const { f, seller, returns, prepare } =
+      await startedRefundFixture();
+
+    const result = await returns.confirmPosRefund(
+      prepare.requestId, seller.id, true,
+    );
+
+    expect(result.amount).toBe(2000);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(8);
+    expect(current.movements).toHaveLength(2);
+
+    const [reservation] = await db.query(
+      `SELECT status, completed_return_id
+       FROM sale_return_requests WHERE id = $1`,
+      [prepare.requestId],
+    );
+
+    expect(reservation.status).toBe('COMPLETED');
+    expect(reservation.completed_return_id).toBe(result.id);
+  });
+
+  it('no duplica confirmacion de reembolso POS', async () => {
+    const { f, seller, returns, prepare } =
+      await startedRefundFixture();
+
+    const first = await returns.confirmPosRefund(
+      prepare.requestId, seller.id, true,
+    );
+
+    const second = await returns.confirmPosRefund(
+      prepare.requestId, seller.id, true,
+    );
+
+    expect(second).toEqual(first);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(8);
+    expect(current.movements).toHaveLength(2);
+  });
+
+  it('protege confirmaciones simultaneas de reembolso', async () => {
+    const { f, seller, returns, prepare } =
+      await startedRefundFixture();
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        returns.confirmPosRefund(
+          prepare.requestId, seller.id, true,
+        ),
+      ),
+    );
+
+    expect(new Set(results.map(r => r.id)).size).toBe(1);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(8);
+    expect(current.movements).toHaveLength(2);
+  });
+
+  it('rechaza confirmar reembolso no iniciado', async () => {
+    const { f, seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    await expect(
+      returns.confirmPosRefund(
+        prepare.requestId, seller.id, true,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+
+    expect((await snapshot(f)).product.stock).toBe(7);
+  });
+
+  it('rechaza confirmar reembolso sin declaracion', async () => {
+    const { f, seller, returns, prepare } =
+      await startedRefundFixture();
+
+    await expect(
+      returns.confirmPosRefund(
+        prepare.requestId, seller.id, false,
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+
+    expect((await snapshot(f)).product.stock).toBe(7);
+  });
+
+  it('rechaza confirmar reembolso por otro administrador', async () => {
+    const { f, seller, returns, prepare } =
+      await startedRefundFixture();
+
+    const other = await reservationFixture();
+
+    expect(other.seller.id).not.toBe(seller.id);
+
+    await expect(
+      returns.confirmPosRefund(
+        prepare.requestId, other.seller.id, true,
+      ),
+    ).rejects.toMatchObject({ status: 404 });
+
+    expect((await snapshot(f)).product.stock).toBe(7);
+  });
+
+  it('conserva reserva si falla confirmacion Kardex', async () => {
+    const { f, seller, sale, returns, prepare } =
+      await startedRefundFixture();
+
+    const spy = jest.spyOn(kardex, 'registerMovement')
+      .mockRejectedValueOnce(new Error('Fallo simulado'));
+
+    try {
+      await expect(
+        returns.confirmPosRefund(
+          prepare.requestId, seller.id, true,
+        ),
+      ).rejects.toThrow('Fallo simulado');
+    } finally {
+      spy.mockRestore();
+    }
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+
+    const [reservation] = await db.query(
+      `SELECT status, completed_return_id
+       FROM sale_return_requests WHERE id = $1`,
+      [prepare.requestId],
+    );
+
+    expect(reservation.status).toBe('REFUND_IN_PROGRESS');
+    expect(reservation.completed_return_id).toBeNull();
+
+    const [count] = await db.query(
+      `SELECT COUNT(*)::int AS total
+       FROM sale_returns WHERE order_id = $1`,
+      [sale.id],
+    );
+
+    expect(count.total).toBe(0);
+
+    const recovered = await returns.confirmPosRefund(
+      prepare.requestId, seller.id, true,
+    );
+
+    expect(recovered.amount).toBe(2000);
+    expect((await snapshot(f)).product.stock).toBe(8);
+  });
+
+  it('rechaza cambiar referencia de reembolso confirmado', async () => {
+    const { seller, returns, prepare } =
+      await startedRefundFixture();
+
+    await returns.confirmPosRefund(
+      prepare.requestId, seller.id, true, 'TEST-001',
+    );
+
+    await expect(
+      returns.confirmPosRefund(
+        prepare.requestId, seller.id, true, 'TEST-002',
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+
+  it('cancela reserva POS sin modificar inventario', async () => {
+    const { f, seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    const result = await returns.cancelPosReturnRequest(
+      prepare.requestId, seller.id,
+    );
+
+    expect(result.status).toBe('CANCELLED');
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+
+    const next = await returns.preparePosReturn(
+      sale.id,
+      { ...prepare, requestId: randomUUID() },
+      seller.id,
+    );
+
+    expect(next.amount).toBe(2000);
+  });
+
+  it('permite repetir cancelacion de reserva POS', async () => {
+    const { seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    const first = await returns.cancelPosReturnRequest(
+      prepare.requestId, seller.id,
+    );
+
+    const second = await returns.cancelPosReturnRequest(
+      prepare.requestId, seller.id,
+    );
+
+    expect(second).toEqual(first);
+  });
+
+  it('impide cancelar reembolso POS iniciado', async () => {
+    const { seller, returns, prepare } =
+      await startedRefundFixture();
+
+    await expect(
+      returns.cancelPosReturnRequest(
+        prepare.requestId, seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('impide cancelar devolucion POS completada', async () => {
+    const { seller, returns, prepare } =
+      await startedRefundFixture();
+
+    await returns.confirmPosRefund(
+      prepare.requestId, seller.id, true,
+    );
+
+    await expect(
+      returns.cancelPosReturnRequest(
+        prepare.requestId, seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('rechaza cancelar reserva de otro administrador', async () => {
+    const { seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    const other = await reservationFixture();
+
+    await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    await expect(
+      returns.cancelPosReturnRequest(
+        prepare.requestId, other.seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('protege carrera entre cancelar e iniciar reembolso', async () => {
+    const { seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    const results = await Promise.allSettled([
+      returns.cancelPosReturnRequest(
+        prepare.requestId, seller.id,
+      ),
+      returns.startPosRefund(
+        prepare.requestId, seller.id,
+      ),
+    ]);
+
+    expect(
+      results.filter(r => r.status === 'fulfilled'),
+    ).toHaveLength(1);
+
+    expect(
+      results.filter(r => r.status === 'rejected'),
+    ).toHaveLength(1);
+
+    const [row] = await db.query(
+      'SELECT status FROM sale_return_requests WHERE id = $1',
+      [prepare.requestId],
+    );
+
+    expect([
+      'CANCELLED',
+      'REFUND_IN_PROGRESS',
+    ]).toContain(row.status);
+  });
+
+
+  async function expireReservationForTest(requestId: string) {
+    await db.query(
+      `UPDATE sale_return_requests
+       SET created_at = NOW() - INTERVAL '20 minutes',
+           expires_at = NOW() - INTERVAL '5 minutes'
+       WHERE id = $1`,
+      [requestId],
+    );
+  }
+
+  async function runReturnExpirationForTest() {
+    const service = new TasksService(
+      db.getRepository(Order),
+      {} as any,
+      {} as any,
+    );
+
+    return service.handleExpiredReturnRequests();
+  }
+
+  it('expira reserva POS preparada', async () => {
+    const { f, seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    await expireReservationForTest(prepare.requestId);
+
+    await runReturnExpirationForTest();
+
+    const [row] = await db.query(
+      'SELECT status FROM sale_return_requests WHERE id = $1',
+      [prepare.requestId],
+    );
+
+    expect(row.status).toBe('EXPIRED');
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+
+    const next = await returns.preparePosReturn(
+      sale.id,
+      { ...prepare, requestId: randomUUID() },
+      seller.id,
+    );
+
+    expect(next.amount).toBe(2000);
+  });
+
+  it('conserva reserva POS vigente', async () => {
+    const { seller, sale, returns, prepare } =
+      await reservationFixture();
+
+    await returns.preparePosReturn(
+      sale.id, prepare, seller.id,
+    );
+
+    await runReturnExpirationForTest();
+
+    const [row] = await db.query(
+      'SELECT status FROM sale_return_requests WHERE id = $1',
+      [prepare.requestId],
+    );
+
+    expect(row.status).toBe('PREPARED');
+  });
+
+  it('no expira reembolso POS iniciado', async () => {
+    const { seller, returns, prepare } =
+      await startedRefundFixture();
+
+    await expireReservationForTest(prepare.requestId);
+
+    await runReturnExpirationForTest();
+
+    const [row] = await db.query(
+      'SELECT status FROM sale_return_requests WHERE id = $1',
+      [prepare.requestId],
+    );
+
+    expect(row.status).toBe('REFUND_IN_PROGRESS');
+
+    const result = await returns.confirmPosRefund(
+      prepare.requestId, seller.id, true,
+    );
+
+    expect(result.amount).toBe(2000);
+  });
+
+  it('no expira reembolso POS en revision', async () => {
+    const { seller, sale, returns, prepare } =
+      await startedRefundFixture();
+
+    await expireReservationForTest(prepare.requestId);
+
+    await db.query(
+      `UPDATE sale_return_requests
+       SET status = 'REVIEW'
+       WHERE id = $1`,
+      [prepare.requestId],
+    );
+
+    await runReturnExpirationForTest();
+
+    const [row] = await db.query(
+      'SELECT status FROM sale_return_requests WHERE id = $1',
+      [prepare.requestId],
+    );
+
+    expect(row.status).toBe('REVIEW');
+
+    await expect(
+      returns.preparePosReturn(
+        sale.id,
+        { ...prepare, requestId: randomUUID() },
+        seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('no modifica devolucion completada al expirar reservas', async () => {
+    const { f, seller, returns, prepare } =
+      await startedRefundFixture();
+
+    const result = await returns.confirmPosRefund(
+      prepare.requestId, seller.id, true,
+    );
+
+    await expireReservationForTest(prepare.requestId);
+
+    await runReturnExpirationForTest();
+
+    const [row] = await db.query(
+      `SELECT status, completed_return_id
+       FROM sale_return_requests WHERE id = $1`,
+      [prepare.requestId],
+    );
+
+    expect(row.status).toBe('COMPLETED');
+    expect(row.completed_return_id).toBe(result.id);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(8);
+    expect(current.movements).toHaveLength(2);
+  });
+
 });
