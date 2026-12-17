@@ -1,3 +1,5 @@
+import { SaleReturnsService } from '../orders/sale-returns.service';
+import { CreateSaleReturnDto } from '../orders/dto/create-sale-return.dto';
 import { Workbook } from 'exceljs';
 import 'reflect-metadata';
 import axios from 'axios';
@@ -2378,6 +2380,444 @@ integration('Integracion de pagos PostgreSQL', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+
+  async function returnFixture() {
+    const alerts = (ordersService as any).stockAlertsService;
+
+    alerts.checkAndAlert.mockResolvedValue(undefined);
+
+    const { f, seller, dto } = await posFixture(10);
+
+    const sale = await ordersService.createPosOrder(
+      dto, seller,
+    );
+
+    const returns = new SaleReturnsService(
+      db.manager,
+      kardex,
+    );
+
+    const request: CreateSaleReturnDto = {
+      requestId: randomUUID(),
+      reason: 'Devolucion de prueba',
+      refundMethod: 'EFECTIVO',
+      refundConfirmed: true,
+      items: [{
+        orderItemId: sale.items[0].id,
+        quantity: 2,
+        restockQuantity: 1,
+      }],
+    };
+
+    return {
+      f, seller, sale, returns, request,
+    };
+  }
+
+
+  it('registra devolucion parcial POS', async () => {
+    const { f, seller, sale, returns, request } =
+      await returnFixture();
+
+    const result = await returns.createPosReturn(
+      sale.id, request, seller.id,
+    );
+
+    expect(result.amount).toBe(2000);
+    expect(result.items[0].quantity).toBe(2);
+    expect(result.items[0].restockQuantity).toBe(1);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(8);
+    expect(current.movements).toHaveLength(2);
+  });
+
+  it('registra devolucion total POS', async () => {
+    const { f, seller, sale, returns, request } =
+      await returnFixture();
+
+    request.items[0].quantity = 3;
+    request.items[0].restockQuantity = 3;
+
+    const result = await returns.createPosReturn(
+      sale.id, request, seller.id,
+    );
+
+    expect(result.amount).toBe(3000);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(10);
+    expect(current.movements).toHaveLength(2);
+  });
+
+  it('no reincorpora productos danados', async () => {
+    const { f, seller, sale, returns, request } =
+      await returnFixture();
+
+    request.items[0].restockQuantity = 0;
+
+    const result = await returns.createPosReturn(
+      sale.id, request, seller.id,
+    );
+
+    expect(result.amount).toBe(2000);
+    expect(result.items[0].returnKardexId).toBeNull();
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+  });
+
+  it('rechaza devolucion superior a cantidad vendida', async () => {
+    const { f, seller, sale, returns, request } =
+      await returnFixture();
+
+    request.items[0].quantity = 4;
+
+    await expect(
+      returns.createPosReturn(
+        sale.id, request, seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+  });
+
+  it('rechaza reincorporacion superior a devolucion', async () => {
+    const { f, seller, sale, returns, request } =
+      await returnFixture();
+
+    request.items[0].restockQuantity = 3;
+
+    await expect(
+      returns.createPosReturn(
+        sale.id, request, seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+  });
+
+  it('rechaza devolucion sin confirmacion', async () => {
+    const { f, seller, sale, returns, request } =
+      await returnFixture();
+
+    request.refundConfirmed = false;
+
+    await expect(
+      returns.createPosReturn(
+        sale.id, request, seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+  });
+
+
+  it('no duplica devoluciones POS', async () => {
+    const { f, seller, sale, returns, request } =
+      await returnFixture();
+
+    const first = await returns.createPosReturn(
+      sale.id, request, seller.id,
+    );
+
+    const second = await returns.createPosReturn(
+      sale.id, request, seller.id,
+    );
+
+    expect(second).toEqual(first);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(8);
+    expect(current.movements).toHaveLength(2);
+  });
+
+  it('rechaza UUID de devolucion con datos modificados', async () => {
+    const { seller, sale, returns, request } =
+      await returnFixture();
+
+    await returns.createPosReturn(
+      sale.id, request, seller.id,
+    );
+
+    request.reason = 'Motivo diferente';
+
+    await expect(
+      returns.createPosReturn(
+        sale.id, request, seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('impide devoluciones acumuladas excesivas', async () => {
+    const { f, seller, sale, returns, request } =
+      await returnFixture();
+
+    await returns.createPosReturn(
+      sale.id, request, seller.id,
+    );
+
+    await expect(
+      returns.createPosReturn(
+        sale.id,
+        { ...request, requestId: randomUUID() },
+        seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(8);
+  });
+
+  it('protege devoluciones simultaneas POS', async () => {
+    const { f, seller, sale, returns, request } =
+      await returnFixture();
+
+    const results = await Promise.allSettled([
+      returns.createPosReturn(
+        sale.id, request, seller.id,
+      ),
+      returns.createPosReturn(
+        sale.id,
+        { ...request, requestId: randomUUID() },
+        seller.id,
+      ),
+    ]);
+
+    expect(
+      results.filter(r => r.status === 'fulfilled'),
+    ).toHaveLength(1);
+
+    expect(
+      results.filter(r => r.status === 'rejected'),
+    ).toHaveLength(1);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(8);
+    expect(current.movements).toHaveLength(2);
+  });
+
+  it('rechaza productos de otra venta en devolucion', async () => {
+    const { seller, sale, returns, request } =
+      await returnFixture();
+
+    const other = await returnFixture();
+
+    request.items[0].orderItemId =
+      other.sale.items[0].id;
+
+    await expect(
+      returns.createPosReturn(
+        sale.id, request, seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  it('rechaza devolucion WEB mediante servicio POS', async () => {
+    const { f, seller, returns, request } =
+      await returnFixture();
+
+    await service.confirmPayment({ token: f.token });
+
+    await expect(
+      returns.createPosReturn(
+        f.orderId, request, seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+
+  it('conserva costo historico en devolucion POS', async () => {
+    const { f, seller, sale, returns, request } =
+      await returnFixture();
+
+    await db.getRepository(Product).update(
+      f.productId,
+      { costPrice: 800 },
+    );
+
+    const result = await returns.createPosReturn(
+      sale.id, request, seller.id,
+    );
+
+    const [movement] = await db.query(
+      'SELECT "unitCost" FROM kardex WHERE id = $1',
+      [result.items[0].returnKardexId],
+    );
+
+    expect(Number(movement.unitCost)).toBe(500);
+
+    const product = await db.getRepository(Product)
+      .findOneByOrFail({ id: f.productId });
+
+    expect(Number(product.costPrice)).toBe(800);
+    expect(product.stock).toBe(8);
+  });
+
+  it('rechaza devolucion por administrador desactivado', async () => {
+    const { f, seller, sale, returns, request } =
+      await returnFixture();
+
+    await db.getRepository(User).update(
+      seller.id, { isActive: false },
+    );
+
+    await expect(
+      returns.createPosReturn(
+        sale.id, request, seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    expect((await snapshot(f)).product.stock).toBe(7);
+  });
+
+  it('rechaza devolucion por usuario no administrador', async () => {
+    const { f, seller, sale, returns, request } =
+      await returnFixture();
+
+    await db.getRepository(User).update(
+      seller.id, { role: UserRole.CUSTOMER },
+    );
+
+    await expect(
+      returns.createPosReturn(
+        sale.id, request, seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    expect((await snapshot(f)).product.stock).toBe(7);
+  });
+
+  it('revierte devolucion si falla Kardex', async () => {
+    const { f, seller, sale, returns, request } =
+      await returnFixture();
+
+    const spy = jest.spyOn(kardex, 'registerMovement')
+      .mockRejectedValueOnce(new Error('Fallo simulado'));
+
+    try {
+      await expect(
+        returns.createPosReturn(
+          sale.id, request, seller.id,
+        ),
+      ).rejects.toThrow('Fallo simulado');
+    } finally {
+      spy.mockRestore();
+    }
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+
+    const [count] = await db.query(
+      'SELECT COUNT(*)::int AS total FROM sale_returns WHERE order_id = $1',
+      [sale.id],
+    );
+
+    expect(count.total).toBe(0);
+  });
+
+  it('procesa reintentos simultaneos de devolucion una vez', async () => {
+    const { f, seller, sale, returns, request } =
+      await returnFixture();
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        returns.createPosReturn(
+          sale.id, request, seller.id,
+        ),
+      ),
+    );
+
+    expect(new Set(results.map(r => r.id)).size).toBe(1);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(8);
+    expect(current.movements).toHaveLength(2);
+  });
+
+  it('permite devoluciones parciales hasta completar venta', async () => {
+    const { f, seller, sale, returns, request } =
+      await returnFixture();
+
+    const first = await returns.createPosReturn(
+      sale.id, request, seller.id,
+    );
+
+    const second = await returns.createPosReturn(
+      sale.id,
+      {
+        ...request,
+        requestId: randomUUID(),
+        items: [{
+          ...request.items[0],
+          quantity: 1,
+          restockQuantity: 1,
+        }],
+      },
+      seller.id,
+    );
+
+    expect(first.amount + second.amount).toBe(3000);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(9);
+    expect(current.movements).toHaveLength(3);
+  });
+
+  it('rechaza metodo de reembolso diferente al original', async () => {
+    const { f, seller, sale, returns, request } =
+      await returnFixture();
+
+    await expect(
+      returns.createPosReturn(
+        sale.id,
+        {
+          ...request,
+          refundMethod: 'TRANSFERENCIA',
+          refundReference: 'TEST-123',
+        },
+        seller.id,
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+
+    expect((await snapshot(f)).product.stock).toBe(7);
+  });
+
+  it('conserva venta original despues de devolucion', async () => {
+    const { seller, sale, returns, request } =
+      await returnFixture();
+
+    await returns.createPosReturn(
+      sale.id, request, seller.id,
+    );
+
+    const [order] = await db.query(
+      'SELECT total, status FROM "order" WHERE id = $1',
+      [sale.id],
+    );
+
+    expect(Number(order.total)).toBe(3000);
+    expect(order.status).toBe('PAGADO');
   });
 
 });
