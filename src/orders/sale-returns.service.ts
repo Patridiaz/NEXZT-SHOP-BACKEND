@@ -490,7 +490,29 @@ export class SaleReturnsService {
     adminId: number,
     refundConfirmed: boolean,
     refundReference?: string,
+    reviewReason?: string,
+    evidenceReference?: string,
   ) {
+    const recovery = reviewReason !== undefined;
+
+    if (recovery) {
+      if (
+        typeof reviewReason !== 'string' ||
+        !reviewReason.trim() ||
+        reviewReason.length > 1000 ||
+        typeof evidenceReference !== 'string' ||
+        !evidenceReference.trim() ||
+        evidenceReference.length > 150
+      ) {
+        throw new BadRequestException(
+          'Motivo y evidencia de revision requeridos',
+        );
+      }
+    } else if (evidenceReference !== undefined) {
+      throw new BadRequestException(
+        'Evidencia sin revision',
+      );
+    }
     if (
       !Number.isSafeInteger(adminId) ||
       adminId <= 0
@@ -556,7 +578,10 @@ export class SaleReturnsService {
           [requestId],
         );
 
-        if (!request || request.admin_id !== adminId) {
+        if (
+          !request ||
+          (!recovery && request.admin_id !== adminId)
+        ) {
           throw new NotFoundException(
             'Solicitud no encontrada',
           );
@@ -569,13 +594,40 @@ export class SaleReturnsService {
             );
           }
 
+          if (recovery) {
+            const [event] = await manager.query(
+              `SELECT admin_id, reason, evidence_reference
+               FROM sale_return_review_events
+               WHERE request_id = $1
+               AND action = 'CONFIRM_REFUND'
+               ORDER BY id DESC
+               LIMIT 1`,
+              [requestId],
+            );
+
+            if (
+              !event ||
+              event.admin_id !== adminId ||
+              event.reason !== reviewReason!.trim() ||
+              event.evidence_reference !== evidenceReference!.trim()
+            ) {
+              throw new ConflictException(
+                'Confirmacion administrativa diferente',
+              );
+            }
+          }
+
           return this.getResult(
             manager,
             request.completed_return_id,
           );
         }
 
-        if (request.status !== 'REFUND_IN_PROGRESS') {
+        if (
+          request.status !== (
+            recovery ? 'REVIEW' : 'REFUND_IN_PROGRESS'
+          )
+        ) {
           throw new ConflictException(
             'Reembolso no iniciado',
           );
@@ -696,6 +748,35 @@ export class SaleReturnsService {
           [requestId, reference, result.id],
         );
 
+        if (recovery) {
+          await manager.query(
+            `INSERT INTO sale_return_review_events (
+               request_id,
+               admin_id,
+               admin_email,
+               action,
+               previous_status,
+               new_status,
+               reason,
+               evidence_reference
+             )
+             VALUES (
+               $1,$2,$3,
+               'CONFIRM_REFUND',
+               'REVIEW',
+               'COMPLETED',
+               $4,$5
+             )`,
+            [
+              requestId,
+              admin.id,
+              admin.email,
+              reviewReason!.trim(),
+              evidenceReference!.trim(),
+            ],
+          );
+        }
+
         return result;
       },
     );
@@ -778,6 +859,193 @@ export class SaleReturnsService {
                updated_at = clock_timestamp()
            WHERE id = $1`,
           [requestId],
+        );
+
+        return this.getRequestResult(
+          manager, requestId,
+        );
+      },
+    );
+  }
+
+  async reviewPosRefund(
+    requestId: string,
+    adminId: number,
+    action: 'MARK_REVIEW' | 'CONFIRM_NO_REFUND',
+    reason: string,
+    evidenceReference?: string,
+  ) {
+    if (
+      !Number.isSafeInteger(adminId) ||
+      adminId <= 0 ||
+      adminId > 2147483647
+    ) {
+      throw new ForbiddenException();
+    }
+
+    if (
+      typeof requestId !== 'string' ||
+      requestId.length !== 36 ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)
+    ) {
+      throw new BadRequestException('UUID invalido');
+    }
+
+    if (
+      action !== 'MARK_REVIEW' &&
+      action !== 'CONFIRM_NO_REFUND'
+    ) {
+      throw new BadRequestException('Accion invalida');
+    }
+
+    if (
+      typeof reason !== 'string' ||
+      !reason.trim() ||
+      reason.length > 1000
+    ) {
+      throw new BadRequestException(
+        'Motivo de revision invalido',
+      );
+    }
+
+    if (
+      evidenceReference !== undefined &&
+      (
+        typeof evidenceReference !== 'string' ||
+        evidenceReference.length > 150
+      )
+    ) {
+      throw new BadRequestException(
+        'Referencia de evidencia invalida',
+      );
+    }
+
+    reason = reason.trim();
+
+    const evidence =
+      evidenceReference?.trim() || null;
+
+    if (
+      action === 'CONFIRM_NO_REFUND' &&
+      !evidence
+    ) {
+      throw new BadRequestException(
+        'Debe registrar evidencia de que no hubo reembolso',
+      );
+    }
+
+    requestId = requestId.toLowerCase();
+
+    const previousStatus =
+      action === 'MARK_REVIEW'
+        ? 'REFUND_IN_PROGRESS'
+        : 'REVIEW';
+
+    const newStatus =
+      action === 'MARK_REVIEW'
+        ? 'REVIEW'
+        : 'CANCELLED';
+
+    return this.entityManager.transaction(
+      async manager => {
+        const admin = await manager.findOne(User, {
+          where: { id: adminId },
+          loadEagerRelations: false,
+        });
+
+        if (
+          !admin ||
+          !admin.isActive ||
+          admin.role !== UserRole.ADMIN
+        ) {
+          throw new ForbiddenException();
+        }
+
+        await manager.query(
+          'SELECT pg_advisory_xact_lock(731206, hashtext($1::text))',
+          [requestId],
+        );
+
+        const [request] = await manager.query(
+          `SELECT id, status, refund_started_at
+           FROM sale_return_requests
+           WHERE id = $1
+           FOR UPDATE`,
+          [requestId],
+        );
+
+        if (!request) {
+          throw new NotFoundException(
+            'Solicitud no encontrada',
+          );
+        }
+
+        if (request.status === newStatus) {
+          const [event] = await manager.query(
+            `SELECT admin_id, reason, evidence_reference
+             FROM sale_return_review_events
+             WHERE request_id = $1
+             AND action = $2
+             ORDER BY id DESC
+             LIMIT 1`,
+            [requestId, action],
+          );
+
+          if (
+            event &&
+            event.admin_id === adminId &&
+            event.reason === reason &&
+            event.evidence_reference === evidence
+          ) {
+            return this.getRequestResult(
+              manager, requestId,
+            );
+          }
+
+          throw new ConflictException(
+            'La decision ya fue registrada',
+          );
+        }
+
+        if (
+          request.status !== previousStatus ||
+          !request.refund_started_at
+        ) {
+          throw new ConflictException(
+            'Estado incompatible con la revision',
+          );
+        }
+
+        await manager.query(
+          `UPDATE sale_return_requests
+           SET status = $2,
+               updated_at = clock_timestamp()
+           WHERE id = $1`,
+          [requestId, newStatus],
+        );
+
+        await manager.query(
+          `INSERT INTO sale_return_review_events (
+             request_id,
+             admin_id,
+             admin_email,
+             action,
+             previous_status,
+             new_status,
+             reason,
+             evidence_reference
+           )
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [
+            requestId,
+            admin.id,
+            admin.email,
+            action,
+            previousStatus,
+            newStatus,
+            reason,
+            evidence,
+          ],
         );
 
         return this.getRequestResult(

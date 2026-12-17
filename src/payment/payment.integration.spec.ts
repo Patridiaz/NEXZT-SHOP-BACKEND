@@ -3569,4 +3569,325 @@ integration('Integracion de pagos PostgreSQL', () => {
     expect(current.movements).toHaveLength(2);
   });
 
+
+  it('permite revision por otro administrador', async () => {
+    const { f, seller, returns, prepare } =
+      await startedRefundFixture();
+
+    const other = await reservationFixture();
+
+    expect(other.seller.id).not.toBe(seller.id);
+
+    const result = await returns.reviewPosRefund(
+      prepare.requestId,
+      other.seller.id,
+      'MARK_REVIEW',
+      'Interrupcion de conexion',
+    );
+
+    expect(result.status).toBe('REVIEW');
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+
+    const [event] = await db.query(
+      `SELECT admin_id, action, new_status
+       FROM sale_return_review_events
+       WHERE request_id = $1`,
+      [prepare.requestId],
+    );
+
+    expect(event.admin_id).toBe(other.seller.id);
+    expect(event.action).toBe('MARK_REVIEW');
+    expect(event.new_status).toBe('REVIEW');
+  });
+
+  it('no duplica eventos de revision administrativa', async () => {
+    const { seller, returns, prepare } =
+      await startedRefundFixture();
+
+    const first = await returns.reviewPosRefund(
+      prepare.requestId,
+      seller.id,
+      'MARK_REVIEW',
+      'Conexion interrumpida',
+    );
+
+    const second = await returns.reviewPosRefund(
+      prepare.requestId,
+      seller.id,
+      'MARK_REVIEW',
+      'Conexion interrumpida',
+    );
+
+    expect(second).toEqual(first);
+
+    const [count] = await db.query(
+      `SELECT COUNT(*)::int AS total
+       FROM sale_return_review_events
+       WHERE request_id = $1`,
+      [prepare.requestId],
+    );
+
+    expect(count.total).toBe(1);
+  });
+
+  it('libera reserva tras verificar ausencia de reembolso', async () => {
+    const { f, seller, sale, returns, prepare } =
+      await startedRefundFixture();
+
+    await returns.reviewPosRefund(
+      prepare.requestId,
+      seller.id,
+      'MARK_REVIEW',
+      'Reembolso interrumpido',
+    );
+
+    const result = await returns.reviewPosRefund(
+      prepare.requestId,
+      seller.id,
+      'CONFIRM_NO_REFUND',
+      'Caja revisada sin salida de dinero',
+      'TEST-CAJA-001',
+    );
+
+    expect(result.status).toBe('CANCELLED');
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+
+    const next = await returns.preparePosReturn(
+      sale.id,
+      { ...prepare, requestId: randomUUID() },
+      seller.id,
+    );
+
+    expect(next.amount).toBe(2000);
+
+    const [count] = await db.query(
+      `SELECT COUNT(*)::int AS total
+       FROM sale_return_review_events
+       WHERE request_id = $1`,
+      [prepare.requestId],
+    );
+
+    expect(count.total).toBe(2);
+  });
+
+  it('exige evidencia antes de liberar reserva en revision', async () => {
+    const { seller, returns, prepare } =
+      await startedRefundFixture();
+
+    await returns.reviewPosRefund(
+      prepare.requestId,
+      seller.id,
+      'MARK_REVIEW',
+      'Reembolso interrumpido',
+    );
+
+    await expect(
+      returns.reviewPosRefund(
+        prepare.requestId,
+        seller.id,
+        'CONFIRM_NO_REFUND',
+        'No se entrego dinero',
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+
+    const [row] = await db.query(
+      'SELECT status FROM sale_return_requests WHERE id = $1',
+      [prepare.requestId],
+    );
+
+    expect(row.status).toBe('REVIEW');
+  });
+
+  it('impide liberar reembolso sin revision previa', async () => {
+    const { seller, returns, prepare } =
+      await startedRefundFixture();
+
+    await expect(
+      returns.reviewPosRefund(
+        prepare.requestId,
+        seller.id,
+        'CONFIRM_NO_REFUND',
+        'Caja revisada',
+        'TEST-CAJA-002',
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('rechaza revision por administrador desactivado', async () => {
+    const { seller, returns, prepare } =
+      await startedRefundFixture();
+
+    await db.getRepository(User).update(
+      seller.id, { isActive: false },
+    );
+
+    await expect(
+      returns.reviewPosRefund(
+        prepare.requestId,
+        seller.id,
+        'MARK_REVIEW',
+        'Revision no autorizada',
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+  });
+
+
+  async function reviewedRefundFixture() {
+    const fixture = await startedRefundFixture();
+
+    await fixture.returns.reviewPosRefund(
+      fixture.prepare.requestId,
+      fixture.seller.id,
+      'MARK_REVIEW',
+      'Interrupcion durante reembolso',
+    );
+
+    return fixture;
+  }
+
+  it('recupera reembolso POS por otro administrador', async () => {
+    const { f, seller, returns, prepare } =
+      await reviewedRefundFixture();
+
+    const other = await reservationFixture();
+
+    expect(other.seller.id).not.toBe(seller.id);
+
+    const result = await returns.confirmPosRefund(
+      prepare.requestId,
+      other.seller.id,
+      true,
+      undefined,
+      'Dinero entregado y caja verificada',
+      'TEST-CAJA-003',
+    );
+
+    expect(result.amount).toBe(2000);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(8);
+    expect(current.movements).toHaveLength(2);
+
+    const [event] = await db.query(
+      `SELECT admin_id, action, new_status
+       FROM sale_return_review_events
+       WHERE request_id = $1
+       AND action = 'CONFIRM_REFUND'`,
+      [prepare.requestId],
+    );
+
+    expect(event.admin_id).toBe(other.seller.id);
+    expect(event.new_status).toBe('COMPLETED');
+  });
+
+  it('no duplica recuperacion administrativa de reembolso', async () => {
+    const { f, seller, returns, prepare } =
+      await reviewedRefundFixture();
+
+    const confirm = () => returns.confirmPosRefund(
+      prepare.requestId,
+      seller.id,
+      true,
+      undefined,
+      'Caja verificada',
+      'TEST-CAJA-004',
+    );
+
+    const first = await confirm();
+    const second = await confirm();
+
+    expect(second).toEqual(first);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(8);
+    expect(current.movements).toHaveLength(2);
+
+    const [count] = await db.query(
+      `SELECT COUNT(*)::int AS total
+       FROM sale_return_review_events
+       WHERE request_id = $1
+       AND action = 'CONFIRM_REFUND'`,
+      [prepare.requestId],
+    );
+
+    expect(count.total).toBe(1);
+  });
+
+  it('exige evidencia para recuperar reembolso POS', async () => {
+    const { seller, returns, prepare } =
+      await reviewedRefundFixture();
+
+    await expect(
+      returns.confirmPosRefund(
+        prepare.requestId,
+        seller.id,
+        true,
+        undefined,
+        'Caja revisada',
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  it('impide confirmar revision sin procedimiento administrativo', async () => {
+    const { seller, returns, prepare } =
+      await reviewedRefundFixture();
+
+    await expect(
+      returns.confirmPosRefund(
+        prepare.requestId, seller.id, true,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('protege decisiones administrativas simultaneas', async () => {
+    const { seller, returns, prepare } =
+      await reviewedRefundFixture();
+
+    const results = await Promise.allSettled([
+      returns.confirmPosRefund(
+        prepare.requestId,
+        seller.id,
+        true,
+        undefined,
+        'Reembolso comprobado',
+        'TEST-CAJA-005',
+      ),
+      returns.reviewPosRefund(
+        prepare.requestId,
+        seller.id,
+        'CONFIRM_NO_REFUND',
+        'Reembolso no realizado',
+        'TEST-CAJA-006',
+      ),
+    ]);
+
+    expect(
+      results.filter(r => r.status === 'fulfilled'),
+    ).toHaveLength(1);
+
+    expect(
+      results.filter(r => r.status === 'rejected'),
+    ).toHaveLength(1);
+
+    const [row] = await db.query(
+      'SELECT status FROM sale_return_requests WHERE id = $1',
+      [prepare.requestId],
+    );
+
+    expect([
+      'COMPLETED',
+      'CANCELLED',
+    ]).toContain(row.status);
+  });
+
 });
