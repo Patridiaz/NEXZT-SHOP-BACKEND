@@ -1,3 +1,4 @@
+import { IsUUID } from 'class-validator';
 import {
   IsEmail,
   IsNotEmpty,
@@ -106,6 +107,11 @@ export class PosItemDto {
 }
 
 export class CreatePosOrderDto {
+
+  @IsUUID('4')
+  posRequestId: string;
+
+
   @IsArray()
   @ArrayMinSize(1)
   @ArrayMaxSize(500)

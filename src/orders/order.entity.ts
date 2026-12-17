@@ -39,6 +39,22 @@ export class Order {
   @Column({ type: 'varchar', unique: true, nullable: true })
   orderCode: string;
 
+  @Column({
+    type: 'uuid',
+    nullable: true,
+    select: false,
+  })
+  posRequestId: string | null;
+
+  @Column({
+    type: 'varchar',
+    length: 64,
+    nullable: true,
+    select: false,
+  })
+  posRequestHash: string | null;
+
+
   // ... (Relaciones de User, GuestEmail, etc. siguen igual)
   @ManyToOne(() => User, { nullable: true, onDelete: 'SET NULL' })
   user: User | null;

@@ -1259,6 +1259,7 @@ integration('Integracion de pagos PostgreSQL', () => {
     });
 
     const dto: CreatePosOrderDto = {
+      posRequestId: randomUUID(),
       items: [
         {
           productId: f.productId,
@@ -1477,7 +1478,10 @@ integration('Integracion de pagos PostgreSQL', () => {
 
     const results = await Promise.allSettled([
       ordersService.createPosOrder(dto, seller),
-      ordersService.createPosOrder(dto, seller),
+      ordersService.createPosOrder({
+        ...dto,
+        posRequestId: randomUUID(),
+      }, seller),
     ]);
 
     expect(
@@ -2208,6 +2212,172 @@ integration('Integracion de pagos PostgreSQL', () => {
 
     expect([15, 20]).toContain(current.product.stock);
     expect(current.movements).toHaveLength(1);
+  });
+
+
+  it('recupera una venta POS repetida', async () => {
+    const { f, seller, dto } = await posFixture(10);
+
+    const first = await ordersService.createPosOrder(dto, seller);
+    const second = await ordersService.createPosOrder(dto, seller);
+
+    expect(second).toEqual(first);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+
+    const [count] = await db.query(
+      'SELECT COUNT(*)::int AS total FROM "order" WHERE "posRequestId" = $1',
+      [dto.posRequestId],
+    );
+
+    expect(count.total).toBe(1);
+  });
+
+  it('procesa reintentos POS simultaneos una sola vez', async () => {
+    const { f, seller, dto } = await posFixture(10);
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        ordersService.createPosOrder(dto, seller),
+      ),
+    );
+
+    expect(new Set(results.map(r => r.id)).size).toBe(1);
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+  });
+
+  it('rechaza UUID POS reutilizado con otra cantidad', async () => {
+    const { f, seller, dto } = await posFixture(10);
+
+    await ordersService.createPosOrder(dto, seller);
+
+    await expect(
+      ordersService.createPosOrder({
+        ...dto,
+        items: [{
+          ...dto.items[0],
+          quantity: 2,
+        }],
+      }, seller),
+    ).rejects.toMatchObject({ status: 409 });
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+  });
+
+  it('rechaza UUID POS utilizado por otro vendedor', async () => {
+    const { f, seller, dto } = await posFixture(10);
+    const other = await posFixture(10);
+
+    await ordersService.createPosOrder(dto, seller);
+
+    await expect(
+      ordersService.createPosOrder(dto, other.seller),
+    ).rejects.toMatchObject({ status: 409 });
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+  });
+
+  it('rechaza UUID POS invalido', async () => {
+    const { f, seller, dto } = await posFixture(10);
+
+    await expect(
+      ordersService.createPosOrder({
+        ...dto,
+        posRequestId: 'invalido',
+      }, seller),
+    ).rejects.toMatchObject({ status: 400 });
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(10);
+    expect(current.movements).toHaveLength(0);
+  });
+
+  it('permite reintentar POS despues de rollback', async () => {
+    const { f, seller, dto } = await posFixture(10);
+
+    await expect(
+      ordersService.createPosOrder({
+        ...dto,
+        cashReceived: 100,
+      }, seller),
+    ).rejects.toThrow();
+
+    const before = await snapshot(f);
+
+    expect(before.product.stock).toBe(10);
+    expect(before.movements).toHaveLength(0);
+
+    await ordersService.createPosOrder(dto, seller);
+
+    const after = await snapshot(f);
+
+    expect(after.product.stock).toBe(7);
+    expect(after.movements).toHaveLength(1);
+  });
+
+  it('protege stock administrativo despues de una venta WEB', async () => {
+    const f = await fixture(10, 3);
+
+    await service.confirmPayment({ token: f.token });
+
+    await expect(
+      products.update(f.productId, {
+        stock: 10,
+        expectedStock: 10,
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+
+    const current = await snapshot(f);
+
+    expect(current.product.stock).toBe(7);
+    expect(current.movements).toHaveLength(1);
+    expect(current.order.status).toBe('PAGADO');
+  });
+
+
+  it('no duplica alertas ante reintentos POS', async () => {
+    const { f, seller, dto } = await posFixture(10);
+
+    const alerts = (ordersService as any).stockAlertsService;
+
+    const spy = jest.spyOn(alerts, 'checkAndAlert')
+      .mockResolvedValue(undefined);
+
+    try {
+      spy.mockClear();
+
+      const results = await Promise.all(
+        Array.from({ length: 5 }, () =>
+          ordersService.createPosOrder(dto, seller),
+        ),
+      );
+
+      expect(new Set(results.map(r => r.id)).size).toBe(1);
+
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenCalledWith([f.productId]);
+
+      const current = await snapshot(f);
+
+      expect(current.product.stock).toBe(7);
+      expect(current.movements).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
 });

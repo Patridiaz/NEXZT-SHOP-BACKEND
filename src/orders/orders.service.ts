@@ -1,3 +1,4 @@
+import { ConflictException } from '@nestjs/common';
 import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, EntityManager } from 'typeorm';
@@ -427,6 +428,17 @@ export class OrdersService {
       );
     }
 
+    if (
+      typeof dto.posRequestId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(dto.posRequestId)
+    ) {
+      throw new BadRequestException(
+        'Identificador de solicitud POS invalido',
+      );
+    }
+
+    const posRequestId = dto.posRequestId.toLowerCase();
+
     const ids = new Set<number>();
 
     for (const item of dto.items) {
@@ -465,6 +477,26 @@ export class OrdersService {
       (a, b) => a.productId - b.productId,
     );
 
+    const posRequestHash = createHash('sha256')
+      .update(JSON.stringify({
+        sellerId: cashierUser.id,
+        paymentMethod: dto.paymentMethod,
+        customerName: dto.customerName || 'Publico General',
+        customerRut: dto.customerRut || null,
+        customerEmail: dto.customerEmail || null,
+        customerPhone: dto.customerPhone || null,
+        cashReceived:
+          dto.paymentMethod === PaymentMethod.EFECTIVO
+            ? dto.cashReceived ?? null
+            : null,
+        items: items.map(item => ({
+          productId: item.productId,
+          quantity: item.quantity,
+          price: item.price ?? null,
+        })),
+      }))
+      .digest('hex');
+
     const result = await this.entityManager.transaction(
       async manager => {
         const seller = await manager.findOne(User, {
@@ -480,6 +512,37 @@ export class OrdersService {
           throw new BadRequestException(
             'Vendedor no autorizado',
           );
+        }
+
+        await manager.query(
+          'SELECT pg_advisory_xact_lock(731205, hashtext($1::text))',
+          [posRequestId],
+        );
+
+        const existing = await manager
+          .getRepository(Order)
+          .createQueryBuilder('o')
+          .addSelect('o.posRequestHash')
+          .leftJoinAndSelect('o.items', 'item')
+          .leftJoinAndSelect('item.product', 'product')
+          .where('o.posRequestId = :posRequestId', {
+            posRequestId,
+          })
+          .getOne();
+
+        if (existing) {
+          if (
+            existing.sellerId !== seller.id ||
+            existing.channel !== OrderChannel.POS ||
+            existing.posRequestHash !== posRequestHash
+          ) {
+            throw new ConflictException({
+              message: 'Solicitud POS en conflicto',
+              code: 'POS_REQUEST_CONFLICT',
+            });
+          }
+
+          return { created: false, response: this.toPosResponse(existing, seller) };
         }
 
         const posOrderCode = '#POS-' + randomUUID();
@@ -594,6 +657,8 @@ export class OrdersService {
 
         const order = manager.create(Order, {
           orderCode: posOrderCode,
+          posRequestId,
+          posRequestHash,
           items: orderItems,
           total: totalAmount,
           shippingCost: 0,
@@ -612,49 +677,57 @@ export class OrdersService {
 
         const saved = await manager.save(order);
 
-        return {
-          id: saved.id,
-          orderCode: saved.orderCode,
-          total: Number(saved.total),
-          status: saved.status,
-          channel: saved.channel,
-          shippingCost: 0,
-          paymentMethod: saved.paymentMethod,
-          deliveryStatus: saved.deliveryStatus,
-          customerName: saved.customerName,
-          customerRut: saved.customerRut,
-          customerEmail: saved.customerEmail,
-          customerPhone: saved.customerPhone,
-          cashReceived,
-          changeGiven,
-          createdAt: saved.createdAt,
-          sellerId: seller.id,
-          seller: {
-            id: seller.id,
-            name: seller.name,
-          },
-          items: saved.items.map(item => ({
-            id: item.id,
-            quantity: item.quantity,
-            price: Number(item.price),
-            product: {
-              id: item.product.id,
-              code: item.product.code,
-              name: item.product.name,
-              imageUrl: item.product.imageUrl,
-            },
-          })),
-        };
+        return { created: true, response: this.toPosResponse(saved, seller) };
       },
     );
 
-    this.stockAlertsService
-      .checkAndAlert([...ids])
-      .catch(() => {
-        console.error('Error evaluando alertas POS');
-      });
+    if (result.created) {
+      this.stockAlertsService
+        .checkAndAlert([...ids])
+        .catch(() => {
+          console.error('Error evaluando alertas POS');
+        });
+    }
 
-    return result;
+    return result.response;
+  }
+
+  private toPosResponse(saved: Order, seller: User) {
+    return {
+      id: saved.id,
+      orderCode: saved.orderCode,
+      total: Number(saved.total),
+      status: saved.status,
+      channel: saved.channel,
+      shippingCost: Number(saved.shippingCost),
+      paymentMethod: saved.paymentMethod,
+      deliveryStatus: saved.deliveryStatus,
+      customerName: saved.customerName,
+      customerRut: saved.customerRut,
+      customerEmail: saved.customerEmail,
+      customerPhone: saved.customerPhone,
+      cashReceived: Number(saved.cashReceived),
+      changeGiven: Number(saved.changeGiven),
+      createdAt: saved.createdAt,
+      sellerId: seller.id,
+      seller: {
+        id: seller.id,
+        name: seller.name,
+      },
+      items: [...saved.items]
+        .sort((a, b) => a.id - b.id)
+        .map(item => ({
+          id: item.id,
+          quantity: item.quantity,
+          price: Number(item.price),
+          product: {
+            id: item.product.id,
+            code: item.product.code,
+            name: item.product.name,
+            imageUrl: item.product.imageUrl,
+          },
+        })),
+    };
   }
 
   async findAll(channel?: string) {
