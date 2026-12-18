@@ -24,7 +24,8 @@ describe('JWT opcional en operaciones transaccionales', () => {
   const secret = randomBytes(32).toString('hex');
   const jwt = new JwtService({ secret });
   const user = {
-    id: 7, role: UserRole.ADMIN, isActive: true,
+    id: 7, role: UserRole.ADMIN, isActive: true, sessionVersion: '1',
+    sessionGeneration: 'b94a072d-65d8-4304-8a14-788b4e623fa9',
     email: 'test@example.invalid', password: 'hash-ficticio',
   } as User;
   const claims = { sub: user.id, sb: createSessionBinding(user, secret) };

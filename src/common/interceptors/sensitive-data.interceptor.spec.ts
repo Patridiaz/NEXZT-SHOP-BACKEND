@@ -32,6 +32,8 @@ describe('Proteccion de datos sensibles', () => {
         seller: {
           id: 1,
           password: 'hash-ficticio',
+          sessionVersion: '9',
+          sessionGeneration: 'b94a072d-65d8-4304-8a14-788b4e623fa9',
         },
       }),
     ).toEqual({

@@ -28,7 +28,10 @@ export class UsersService {
 
 
   async findById(id: number): Promise<User | null> {
-    return this.usersRepository.findOne({ where: { id } });
+    return this.usersRepository.createQueryBuilder('account')
+      .addSelect(['account.sessionVersion', 'account.sessionGeneration'])
+      .where('account.id = :id', { id })
+      .getOne();
   }
 
   async findAll(): Promise<User[]> {

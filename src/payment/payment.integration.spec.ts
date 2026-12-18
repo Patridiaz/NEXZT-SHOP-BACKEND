@@ -63,7 +63,9 @@ integration('Integracion de pagos PostgreSQL', () => {
     if (
       process.env.NODE_ENV !== 'test' ||
       process.env.DB_DATABASE !== 'nextz_payment_test' ||
-      process.env.DB_HOST !== '127.0.0.1'
+      process.env.DB_HOST !== '127.0.0.1' ||
+      process.env.NEXTZ_PAYMENT_TEST_PORT !== '55473' ||
+      !process.env.NEXTZ_TEST_MIGRATOR_PASSWORD
     ) {
       throw new Error('Base de pruebas no autorizada');
     }
@@ -71,9 +73,9 @@ integration('Integracion de pagos PostgreSQL', () => {
     db = new DataSource({
       type: 'postgres',
       host: '127.0.0.1',
-      port: 5432,
-      username: 'postgres',
-      password: '',
+      port: Number(process.env.NEXTZ_PAYMENT_TEST_PORT),
+      username: 'nextz_migrator',
+      password: process.env.NEXTZ_TEST_MIGRATOR_PASSWORD,
       database: 'nextz_payment_test',
       entities: ['src/**/*.entity.ts'],
       synchronize: false,

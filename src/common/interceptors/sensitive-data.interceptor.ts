@@ -10,6 +10,8 @@ import { Observable, map } from 'rxjs';
 
 const sensitiveFields = new Set([
   'password',
+  'sessionVersion',
+  'sessionGeneration',
   'resetPasswordToken',
   'resetPasswordExpires',
   'guestAccessTokenHash',
