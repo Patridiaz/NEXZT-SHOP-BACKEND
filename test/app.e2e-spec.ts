@@ -20,7 +20,8 @@ describe('GET / con AppModule', () => {
   const secret = randomBytes(32).toString('hex');
   const jwt = new JwtService({ secret });
   const customer = Object.assign(new User(), {
-    id: 1, role: UserRole.CUSTOMER, isActive: true,
+    id: 1, role: UserRole.CUSTOMER, isActive: true, sessionVersion: '1',
+    sessionGeneration: 'b94a072d-65d8-4304-8a14-788b4e623fa9',
     email: 'customer@example.invalid', password: 'hash-ficticio',
   });
   const admin = Object.assign(new User(), customer, {

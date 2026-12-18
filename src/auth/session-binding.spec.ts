@@ -9,6 +9,8 @@ describe('Seguridad de sesiones', () => {
 
   const user = {
     id: 1,
+    sessionVersion: '1',
+    sessionGeneration: 'b94a072d-65d8-4304-8a14-788b4e623fa9',
     password: 'hash-original',
     email: 'test@example.com',
     role: UserRole.ADMIN,
@@ -21,6 +23,23 @@ describe('Seguridad de sesiones', () => {
       original,
       createSessionBinding(user, secret),
     )).toBe(true);
+  });
+
+  it('distingue versiones consecutivas aun por encima del máximo entero seguro de JS', () => {
+    const previous = createSessionBinding({ ...user, sessionVersion: '9007199254740992' }, secret);
+    const current = createSessionBinding({ ...user, sessionVersion: '9007199254740993' }, secret);
+    expect(matchesSessionBinding(previous, current)).toBe(false);
+  });
+
+  it('rechaza una generación ausente y distingue cuentas con el mismo id', () => {
+    expect(() => createSessionBinding({ ...user, sessionGeneration: '' }, secret)).toThrow();
+    expect(createSessionBinding({
+      ...user, sessionGeneration: 'fde33dd5-36d4-46dd-bde3-f46443ea0ca2',
+    }, secret)).not.toBe(original);
+  });
+
+  it('no admite una versión sin inicializar', () => {
+    expect(() => createSessionBinding({ ...user, sessionVersion: '' }, secret)).toThrow();
   });
 
   it('invalida sesion al cambiar contrasena', () => {

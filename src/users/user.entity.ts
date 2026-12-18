@@ -47,6 +47,13 @@ export class User {
   @Column({ default: true })
   isActive: boolean;
 
+  // PostgreSQL devuelve bigint como texto. Solo el trigger administra este contador.
+  @Column({ type: 'bigint', default: 1, select: false, insert: false, update: false })
+  sessionVersion: string;
+
+  @Column({ type: 'uuid', select: false, insert: false, update: false })
+  sessionGeneration: string;
+
   @Column({ type: 'varchar', nullable: true })
   resetPasswordToken: string | null;
 

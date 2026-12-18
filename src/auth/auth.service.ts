@@ -40,7 +40,10 @@ export class AuthService {
   ) {}
 
   async validateUser(email: string, password: string) {
-    const user = await this.userRepo.findOneBy({ email });
+    const user = await this.userRepo.createQueryBuilder('account')
+      .addSelect(['account.sessionVersion', 'account.sessionGeneration'])
+      .where('account.email = :email', { email })
+      .getOne();
 
     if (!user || !user.isActive) {
       return null;
