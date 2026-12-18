@@ -1,5 +1,7 @@
 /* eslint-disable prettier/prettier */
 import { Module } from '@nestjs/common';
+import { AppController } from './app.controller';
+import { AppService } from './app.service';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { UsersModule } from './users/users.module';
@@ -62,7 +64,9 @@ import { SubdivisionsModule } from './subdivisions/subdivisions.module';
     KardexModule,
     SubdivisionsModule,
   ],
+  controllers: [AppController],
   providers: [
+    AppService,
     {
       provide: APP_GUARD,
       useClass: JwtAuthGuard,
