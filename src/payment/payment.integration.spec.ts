@@ -102,6 +102,8 @@ integration('Integracion de pagos PostgreSQL', () => {
       db.manager,
     );
 
+    process.env.FRONTEND_URL = 'https://qa.nextz.cl';
+    process.env.FRONTEND_SUCCESS_URL = 'https://qa.nextz.cl/checkout/success';
     process.env.FLOW_BASE_URL =
       'https://sandbox.flow.cl/api';
 
@@ -109,10 +111,10 @@ integration('Integracion de pagos PostgreSQL', () => {
     process.env.FLOW_SECRET_KEY = 'fake-secret-key';
 
     process.env.FLOW_CONFIRM_URL =
-      'https://example.invalid/payments/confirm';
+      'https://api-qa.nextz.cl/payments/confirm';
 
     process.env.FLOW_RETURN_URL =
-      'https://example.invalid/payments/return';
+      'https://api-qa.nextz.cl/payments/return';
 
     flowPost = jest.spyOn(axios, 'post');
 
@@ -2746,7 +2748,11 @@ integration('Integracion de pagos PostgreSQL', () => {
       ),
     );
 
-    expect(new Set(results.map(r => r.id)).size).toBe(1);
+    const ids = results.map(result => {
+      if (!('id' in result)) throw new Error('Se esperaba una devolución registrada');
+      return result.id;
+    });
+    expect(new Set(ids).size).toBe(1);
 
     const current = await snapshot(f);
 
@@ -2838,6 +2844,7 @@ integration('Integracion de pagos PostgreSQL', () => {
       sale.id, prepare, seller.id,
     );
 
+    if (!('status' in result)) throw new Error('Se esperaba una reserva');
     expect(result.status).toBe('PREPARED');
     expect(result.amount).toBe(2000);
 

@@ -1,3 +1,4 @@
+import { flowConfig } from './flow-config';
 import {
   Controller,
   Get,
@@ -117,7 +118,7 @@ export class CheckoutController {
           <p style="line-height:1.6">
             ${message}
           </p>
-          <a href="https://nextz.cl"
+          <a href="${flowConfig().frontend}"
             style="
               display:inline-block;
               padding:14px 24px;

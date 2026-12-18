@@ -1,3 +1,4 @@
+import { flowConfig } from './flow-config';
 import {
   Controller,
   Post,
@@ -11,7 +12,6 @@ import {
   HttpCode,
   HttpStatus,
   ParseIntPipe,
-  ServiceUnavailableException,
 } from '@nestjs/common';
 
 import type { Request, Response } from 'express';
@@ -62,35 +62,12 @@ export class PaymentController {
     @Body('token') token: string,
     @Res() res: Response,
   ) {
-    let target: URL;
-
-    try {
-      target = new URL(
-        process.env.FRONTEND_SUCCESS_URL || '',
-      );
-
-      if (
-        target.protocol !== 'https:' ||
-        target.username ||
-        target.password ||
-        target.port ||
-        !['nextz.cl', 'www.nextz.cl']
-          .includes(target.hostname)
-      ) {
-        throw new Error('URL no permitida');
-      }
-    } catch {
-      throw new ServiceUnavailableException(
-        'Retorno de pago no disponible',
-      );
-    }
-
     res.set({
       'Cache-Control': 'no-store',
       'Referrer-Policy': 'no-referrer',
     });
 
-    target.searchParams.delete('token');
+    const target = new URL(flowConfig().success);
 
     if (
       typeof token !== 'string' ||
