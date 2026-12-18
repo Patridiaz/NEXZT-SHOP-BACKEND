@@ -102,6 +102,8 @@ integration('Integracion de pagos PostgreSQL', () => {
       db.manager,
     );
 
+    process.env.FRONTEND_URL = 'https://qa.nextz.cl';
+    process.env.FRONTEND_SUCCESS_URL = 'https://qa.nextz.cl/checkout/success';
     process.env.FLOW_BASE_URL =
       'https://sandbox.flow.cl/api';
 
@@ -109,10 +111,10 @@ integration('Integracion de pagos PostgreSQL', () => {
     process.env.FLOW_SECRET_KEY = 'fake-secret-key';
 
     process.env.FLOW_CONFIRM_URL =
-      'https://example.invalid/payments/confirm';
+      'https://api-qa.nextz.cl/payments/confirm';
 
     process.env.FLOW_RETURN_URL =
-      'https://example.invalid/payments/return';
+      'https://api-qa.nextz.cl/payments/return';
 
     flowPost = jest.spyOn(axios, 'post');
 

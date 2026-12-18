@@ -1,3 +1,4 @@
+import { flowConfig } from './flow-config';
 import { Injectable, HttpException, Logger, HttpStatus } from '@nestjs/common';
 import axios from 'axios';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -25,7 +26,6 @@ export class PaymentService {
   private baseUrl = process.env.FLOW_BASE_URL!;
   private apiKey = process.env.FLOW_API_KEY!;
   private secretKey = process.env.FLOW_SECRET_KEY!;
-  private confirmUrl = process.env.FLOW_CONFIRM_URL!;
 
   constructor(
     @InjectRepository(PaymentTransaction) private transactionRepo: Repository<PaymentTransaction>,
@@ -44,27 +44,9 @@ export class PaymentService {
     userId?: number,
     guestAccessToken?: string,
   ) {
-    if (
-      !this.apiKey ||
-      !this.secretKey ||
-      !this.baseUrl ||
-      !this.confirmUrl ||
-      !process.env.FLOW_RETURN_URL
-    ) {
-      throw new ServiceUnavailableException(
-        'Servicio de pagos no disponible',
-      );
-    }
-
-    if (
-      ![
-        'https://www.flow.cl/api',
-        'https://sandbox.flow.cl/api',
-      ].includes(this.baseUrl)
-    ) {
-      throw new ServiceUnavailableException(
-        'Configuracion de pagos invalida',
-      );
+    const config = flowConfig();
+    if (!this.apiKey || !this.secretKey || this.baseUrl !== config.base) {
+      throw new ServiceUnavailableException('Servicio de pagos no disponible');
     }
 
     const attempt = await this.orderRepo.manager.transaction(
@@ -202,6 +184,9 @@ export class PaymentService {
     );
 
     if (attempt.existing) {
+      if (!config.allowsPaymentUrl(attempt.paymentUrl)) {
+        throw new ServiceUnavailableException('Destino de pago no permitido');
+      }
       return {
         paymentUrl: attempt.paymentUrl,
         token: attempt.token,
@@ -215,8 +200,8 @@ export class PaymentService {
       amount: String(attempt.amount),
       currency: 'CLP',
       email: attempt.email,
-      urlConfirmation: this.confirmUrl,
-      urlReturn: process.env.FLOW_RETURN_URL!,
+      urlConfirmation: config.confirm,
+      urlReturn: config.paymentReturn,
     };
 
     try {
@@ -251,19 +236,10 @@ export class PaymentService {
         throw new Error('Respuesta Flow invalida');
       }
 
-      const paymentUrl = new URL(data.url);
-
-      if (
-        paymentUrl.protocol !== 'https:' ||
-        paymentUrl.username ||
-        paymentUrl.password ||
-        paymentUrl.port ||
-        !['www.flow.cl', 'flow.cl', 'sandbox.flow.cl']
-          .includes(paymentUrl.hostname)
-      ) {
+      if (!config.allowsPaymentUrl(data.url)) {
         throw new Error('URL de pago invalida');
       }
-
+      const paymentUrl = new URL(data.url);
       paymentUrl.searchParams.set(
         'token',
         data.token,
