@@ -122,7 +122,7 @@ describe('Compatibilidad ExcelJS', () => {
 
     await expect(
       workbook.xlsx.load(
-        Buffer.from('Archivo invalido'),
+        new TextEncoder().encode('Archivo invalido').buffer,
       ),
     ).rejects.toThrow();
   });

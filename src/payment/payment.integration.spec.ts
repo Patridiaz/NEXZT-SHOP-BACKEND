@@ -2748,7 +2748,11 @@ integration('Integracion de pagos PostgreSQL', () => {
       ),
     );
 
-    expect(new Set(results.map(r => r.id)).size).toBe(1);
+    const ids = results.map(result => {
+      if (!('id' in result)) throw new Error('Se esperaba una devolución registrada');
+      return result.id;
+    });
+    expect(new Set(ids).size).toBe(1);
 
     const current = await snapshot(f);
 
@@ -2840,6 +2844,7 @@ integration('Integracion de pagos PostgreSQL', () => {
       sale.id, prepare, seller.id,
     );
 
+    if (!('status' in result)) throw new Error('Se esperaba una reserva');
     expect(result.status).toBe('PREPARED');
     expect(result.amount).toBe(2000);
 
